@@ -2019,7 +2019,8 @@ def index():
 
     saved_locations = SavedLocation.query.filter_by(active=True).order_by(SavedLocation.name).all()
     return render_template('index.html', clientes=customers, packages=packages, clubs=clubs,
-                           saved_locations=saved_locations, restriction=pickup_restriction_info())
+                           saved_locations=saved_locations, restriction=pickup_restriction_info(),
+                           nodriver=nodriver_policy())
 
 @app.route('/promoter/dashboard')
 def promoter_dashboard():
@@ -2436,6 +2437,329 @@ def telnyx_inbound_sms():
         apply_pickup_choice(ch, opts[n - 1], via="sms")
         return jsonify({"ok": True, "moved": c.id, "spot": opts[n - 1]["name"]})
     return jsonify({"ok": True, "ignored": "no pending choice for this number"})
+
+
+# ── No-driver fallback ────────────────────────────────────────────────────────
+# A pickup with no driver NODRIVER_ALERT_MIN minutes before its time is a red
+# flag, not a heads-up. At that moment the system (1) texts ops, (2) texts the
+# guest that the driver is running behind, with a link to wait / pick a later
+# time / take an Uber and get club credit, (3) pings the on-duty drivers to
+# claim the ride with an ETA from the app. Whatever resolves it, ops gets a
+# "crisis averted" text. Settings (Guest List → No-driver fallback):
+#   nodriver_alert_min   minutes before pickup (default 10)
+#   uber_credit_amount   club credit promised when the guest takes an Uber ($)
+class NoDriverCase(db.Model):
+    __tablename__ = "no_driver_case"
+    id          = db.Column(db.Integer, primary_key=True)
+    customer_id = db.Column(db.Integer, index=True)
+    token       = db.Column(db.String(24), unique=True, index=True)
+    status      = db.Column(db.String(16), default="open")   # open | driver | later | uber | closed
+    eta_min     = db.Column(db.Integer, nullable=True)
+    driver_name = db.Column(db.String(100), default="")
+    new_time    = db.Column(db.String(50), default="")
+    credit      = db.Column(db.Float, nullable=True)
+    pinged      = db.Column(db.String(500), default="")      # drivers texted
+    created_at  = db.Column(db.DateTime, default=datetime.utcnow)
+    resolved_at = db.Column(db.DateTime, nullable=True)
+
+def nodriver_alert_min():
+    try:
+        return max(1, int(float(get_setting("nodriver_alert_min", "10") or 10)))
+    except ValueError:
+        return 10
+
+def uber_credit_amount():
+    try:
+        return round(float(get_setting("uber_credit_amount", "25") or 0), 2)
+    except ValueError:
+        return 25.0
+
+def nodriver_policy():
+    return {"alert_min": nodriver_alert_min(), "uber_credit": uber_credit_amount()}
+
+def nodriver_case_for(c):
+    return NoDriverCase.query.filter_by(customer_id=c.id).order_by(NoDriverCase.id.desc()).first()
+
+def nodriver_link(case):
+    return f"{PUBLIC_BASE_URL}/w/{case.token}"
+
+def _ops_text(body):
+    for num in _ops_numbers():
+        send_sms_bg(num, body[:1500])
+
+def _ride_line(c):
+    t = _time_part(c.pickup_datetime) or c.pickup_datetime or "?"
+    return f"{c.nome} {t} · {c.endereco or '?'} → {c.destination or '?'}"
+
+def _dest_latlng(c):
+    if c.dest_lat is not None and c.dest_lng is not None:
+        return c.dest_lat, c.dest_lng
+    club = club_for_destination(c.destination) if c.destination else None
+    if club and club.lat is not None:
+        return club.lat, club.lng
+    return None, None
+
+def rideshare_links(c):
+    """Uber / Lyft deep links with the pickup and destination prefilled (public
+    universal links — no API or approval needed)."""
+    from urllib.parse import quote
+    plat, plng = _pickup_latlng(c)
+    dlat, dlng = _dest_latlng(c)
+    pn, dn = quote(_short_place(c.endereco) or "Pickup"), quote(c.destination or "Destination")
+    uber = "https://m.uber.com/ul/?action=setPickup"
+    lyft = "https://lyft.com/ride?id=lyft"
+    if plat is not None:
+        uber += f"&pickup[latitude]={plat}&pickup[longitude]={plng}&pickup[nickname]={pn}"
+        lyft += f"&pickup[latitude]={plat}&pickup[longitude]={plng}"
+    else:
+        uber += "&pickup=my_location"
+    if dlat is not None:
+        uber += f"&dropoff[latitude]={dlat}&dropoff[longitude]={dlng}&dropoff[nickname]={dn}"
+        lyft += f"&destination[latitude]={dlat}&destination[longitude]={dlng}"
+    return {"uber": uber, "lyft": lyft}
+
+def _drivers_to_ping(c, pdt):
+    """On-duty drivers first; if nobody is on duty, everyone rostered tonight."""
+    entries = roster_at(pdt or vegas_naive_now())
+    positions = gps_positions(allow_fetch=False) or {}
+    duty = [e for e in entries if driver_on_duty(e.driver, car=e.car, positions=positions)]
+    pool = duty or entries
+    seen, out = set(), []
+    for e in pool:
+        if e.driver.id in seen or not (e.driver.phone or "").strip():
+            continue
+        seen.add(e.driver.id); out.append(e.driver)
+    return out
+
+def open_no_driver_case(c, mins_left):
+    """The pickup is NODRIVER_ALERT_MIN away and still has no driver."""
+    case = NoDriverCase(customer_id=c.id, token=_gen_track_token(12), credit=uber_credit_amount())
+    db.session.add(case); db.session.commit()
+    link = nodriver_link(case)
+    t = _time_part(c.pickup_datetime)
+    # 1. guest
+    send_sms_many(c.get_phones() or [c.phone],
+                  f"Hi {c.nome}, your ClubLifter driver is running a few minutes behind for your "
+                  f"{t + ' ' if t else ''}pickup. We're confirming a new arrival time now and will text it to you. "
+                  f"Don't want to wait? See your options here: {link}")
+    # 2. drivers
+    pdt = parse_pickup_datetime(c.pickup_datetime)
+    drivers = _drivers_to_ping(c, pdt)
+    for d in drivers:
+        send_sms_bg(clean_phone(d.phone),
+                    f"ClubLifter: {c.nome}{(' at ' + t) if t else ''} at {_short_place(c.endereco)} has NO DRIVER "
+                    f"({int(max(mins_left, 0))} min away). Can you take it? Open the ClubLifter app → Pickups → "
+                    f"\"Needs a driver\" → Claim, and enter your ETA so the guest gets an update.")
+    case.pinged = ", ".join(d.name for d in drivers)[:500]
+    db.session.commit()
+    # 3. ops
+    _ops_text(f"ClubLifter dispatch ⚠\nNO DRIVER in {int(max(mins_left, 0))} min: {_ride_line(c)}\n"
+              f"Guest texted (wait / later / Uber + ${uber_credit_amount():g} club credit). "
+              f"Drivers pinged: {case.pinged or 'none on the roster'}.\n{PUBLIC_BASE_URL}/admin/guestlist")
+    log_event(c, "ops-alert", f"NO DRIVER {int(max(mins_left, 0))} min before pickup — guest texted options, "
+                              f"drivers pinged: {case.pinged or 'none'}", actor="auto")
+    print(f"[NO-DRIVER] case #{case.id} for ride {c.id} ({c.nome}); pinged {case.pinged or 'nobody'}", flush=True)
+    return case
+
+def _resolve_case(case, c, status, ops_msg, **fields):
+    case.status = status; case.resolved_at = datetime.utcnow()
+    for k, v in fields.items():
+        setattr(case, k, v)
+    db.session.commit()
+    _ops_text(f"ClubLifter dispatch ✅ crisis averted\n{ops_msg}\n{_ride_line(c)}")
+    log_event(c, "ops-alert", f"crisis averted: {ops_msg}", actor="auto")
+    print(f"[NO-DRIVER] case #{case.id} ride {c.id}: {status} — {ops_msg}", flush=True)
+
+def claim_no_driver_ride(c, drv, eta_min, source="driver-claim"):
+    """A driver takes an unclaimed pickup with an ETA (app 'Claim')."""
+    car = driver_car_at(drv)
+    apply_assignment(c, DriverPick(drv, car, None, False, f"claimed by {drv.name}, ETA {eta_min} min"),
+                     source=source, notify_driver=False, notify_guest=False)
+    c.dispatch_status = "enroute"
+    db.session.commit()
+    t = _time_part(c.pickup_datetime)
+    carp = f" in a {c.car_string_val}" if c.car_string_val else ""
+    send_sms_many(c.get_phones() or [c.phone],
+                  f"Good news, {c.nome}! {drv.name} is on the way{carp}, about {eta_min} min out"
+                  f"{(' for your ' + t + ' pickup') if t else ''}. Track them here: {tracking_link(c)}")
+    case = nodriver_case_for(c)
+    if case and case.status == "open":
+        _resolve_case(case, c, "driver", f"{drv.name} claimed the ride, ETA {eta_min} min",
+                      driver_name=drv.name, eta_min=int(eta_min))
+    return case
+
+def guest_wait_later(case, c, minutes):
+    old = c.pickup_datetime
+    pdt = parse_pickup_datetime(old)
+    if not pdt:
+        return None
+    new_dt = (pdt + timedelta(minutes=int(minutes))).strftime("%m/%d/%Y %I:%M %p")
+    c.pickup_datetime = new_dt
+    c.details = (f"Guest moved pickup {int(minutes)} min later (no driver) — " + (c.details or ""))[:500]
+    reset_ride_tracking(c)
+    db.session.commit()
+    log_event(c, "reschedule", f"{old} → {new_dt} by guest (no driver available)", actor="guest")
+    send_sms_many(c.get_phones() or [c.phone],
+                  f"Done, {c.nome}: your ClubLifter pickup is now at {_time_part(new_dt)}. "
+                  f"We'll text you your driver's details shortly.")
+    _resolve_case(case, c, "later", f"guest picked a later time: {_time_part(new_dt)} (was {_time_part(old)})",
+                  new_time=new_dt)
+    return new_dt
+
+def guest_take_uber(case, c):
+    credit = case.credit if case.credit is not None else uber_credit_amount()
+    links = rideshare_links(c)
+    c.needs_transport = False
+    c.motorista = ""; c.motorista_phone = ""
+    c.dispatch_status = "none"
+    c.details = (f"Guest took an Uber (no driver) — owes ${credit:g} club credit — " + (c.details or ""))[:500]
+    db.session.commit()
+    log_event(c, "edit", f"guest chose Uber instead; ${credit:g} club credit promised", actor="guest")
+    send_sms_many(c.get_phones() or [c.phone],
+                  f"Got it, {c.nome}. Book your ride here — Uber: {links['uber']}\nor Lyft: {links['lyft']}\n"
+                  f"Show this text at the door: ClubLifter owes you ${credit:g} in club credit for tonight. Sorry for the wait!")
+    _resolve_case(case, c, "uber", f"guest chose Uber — ${credit:g} club credit to apply", credit=credit)
+    return credit
+
+def no_driver_case_tick():
+    """Close open cases once something else fixed the ride (auto-assign, dispatch
+    edit, cancel) and tell ops; forget cases an hour past the pickup."""
+    now_v = vegas_naive_now()
+    for case in NoDriverCase.query.filter_by(status="open").all():
+        c = Customer.query.get(case.customer_id)
+        if not c:
+            case.status = "closed"; case.resolved_at = datetime.utcnow(); db.session.commit(); continue
+        if c.status not in ("scheduled", "waitlist") or not c.needs_transport:
+            _resolve_case(case, c, "closed", f"ride is now {c.status}" if c.status not in ("scheduled", "waitlist")
+                          else "ride no longer needs transport"); continue
+        if c.motorista and c.motorista not in NO_DRIVER_VALUES:
+            _resolve_case(case, c, "driver", f"{c.motorista} assigned (dispatch/auto)", driver_name=c.motorista); continue
+        pdt = parse_pickup_datetime(c.pickup_datetime)
+        if pdt and now_v - pdt > timedelta(minutes=60):
+            case.status = "closed"; case.resolved_at = datetime.utcnow(); db.session.commit()
+
+def open_no_driver_rides():
+    """Unclaimed pickups with an open case — shown on every driver's board."""
+    out = []
+    for case in NoDriverCase.query.filter_by(status="open").order_by(NoDriverCase.id.desc()).all():
+        c = Customer.query.get(case.customer_id)
+        if not c or c.status not in ("scheduled", "waitlist") or not c.needs_transport:
+            continue
+        if c.motorista and c.motorista not in NO_DRIVER_VALUES:
+            continue
+        lat, lng = _pickup_latlng(c)
+        out.append({"id": c.id, "nome": c.nome, "time": _time_part(c.pickup_datetime), "endereco": c.endereco,
+                    "destination": c.destination, "guests": c.guests or 1, "lat": lat, "lng": lng,
+                    "since": vegas_time(case.created_at)})
+    return out
+
+def _case_summary(case):
+    if not case:
+        return None
+    return {"status": case.status, "eta_min": case.eta_min, "driver": case.driver_name, "new_time": case.new_time,
+            "credit": case.credit, "link": nodriver_link(case), "pinged": case.pinged,
+            "opened_at": vegas_time(case.created_at), "resolved_at": vegas_time(case.resolved_at) if case.resolved_at else ""}
+
+@app.route('/admin/no-driver-policy', methods=['GET', 'POST'])
+def admin_no_driver_policy():
+    """GET: settings + today's cases. POST alert_min / uber_credit (dispatch roles)."""
+    if not can_dispatch():
+        return jsonify({"success": False, "error": "Unauthorized"}), 401
+    if request.method == 'POST':
+        src = request.form if request.form else (request.get_json(silent=True) or {})
+        if src.get("alert_min") not in (None, ""):
+            try:
+                set_setting("nodriver_alert_min", str(max(1, min(180, int(float(src.get("alert_min")))))))
+            except ValueError:
+                return jsonify({"success": False, "error": "alert_min must be a number of minutes"}), 400
+        if src.get("uber_credit") not in (None, ""):
+            try:
+                set_setting("uber_credit_amount", str(max(0.0, float(src.get("uber_credit")))))
+            except ValueError:
+                return jsonify({"success": False, "error": "uber_credit must be a dollar amount"}), 400
+        print(f"[NO-DRIVER] policy {nodriver_policy()} by {session.get('username')}", flush=True)
+    since = datetime.utcnow() - timedelta(hours=36)
+    cases = []
+    for case in NoDriverCase.query.filter(NoDriverCase.created_at >= since).order_by(NoDriverCase.id.desc()).all():
+        c = Customer.query.get(case.customer_id)
+        d = _case_summary(case); d.update({"id": case.id, "customer_id": case.customer_id,
+                                          "name": c.nome if c else "?", "time": c.pickup_datetime if c else "",
+                                          "pickup": c.endereco if c else "", "destination": c.destination if c else ""})
+        cases.append(d)
+    out = nodriver_policy(); out.update({"success": True, "cases": cases, "ops_numbers": _ops_numbers()})
+    return jsonify(out)
+
+@app.route('/w/<token>')
+def no_driver_page(token):
+    case = NoDriverCase.query.filter_by(token=token).first()
+    c = Customer.query.get(case.customer_id) if case else None
+    if not case or not c:
+        return render_template('no_driver.html', found=False), 404
+    return render_template('no_driver.html', found=True, token=token, guest_name=c.nome or "there",
+                           when=_time_part(c.pickup_datetime), pickup=c.endereco or "", destination=c.destination or "",
+                           status=case.status, credit=(case.credit if case.credit is not None else uber_credit_amount()),
+                           eta=case.eta_min, driver=case.driver_name or c.motorista or "", new_time=_time_part(case.new_time),
+                           links=rideshare_links(c), track=tracking_link(c) if c.motorista else "",
+                           later_options=[15, 30, 45, 60])
+
+@app.route('/w/<token>/data')
+def no_driver_data(token):
+    case = NoDriverCase.query.filter_by(token=token).first()
+    c = Customer.query.get(case.customer_id) if case else None
+    if not case or not c:
+        return jsonify({"found": False}), 404
+    d = _case_summary(case); d.update({"found": True, "driver": case.driver_name or c.motorista or "",
+                                      "car": c.car_string_val or "", "time": _time_part(c.pickup_datetime),
+                                      "track": tracking_link(c) if c.motorista else ""})
+    return jsonify(d)
+
+@app.route('/w/<token>/choose', methods=['POST'])
+def no_driver_choose(token):
+    case = NoDriverCase.query.filter_by(token=token).first()
+    c = Customer.query.get(case.customer_id) if case else None
+    if not case or not c:
+        return jsonify({"success": False, "error": "This link is no longer valid."}), 404
+    if case.status != "open":
+        return jsonify({"success": False, "error": "This has already been sorted out — refresh the page."}), 400
+    src = request.form if request.form else (request.get_json(silent=True) or {})
+    choice = (src.get("choice") or "").strip().lower()
+    if choice == "later":
+        try:
+            mins = int(src.get("minutes") or 0)
+        except ValueError:
+            mins = 0
+        if mins not in (15, 30, 45, 60):
+            return jsonify({"success": False, "error": "Pick 15, 30, 45 or 60 minutes."}), 400
+        new_dt = guest_wait_later(case, c, mins)
+        if not new_dt:
+            return jsonify({"success": False, "error": "Couldn't move the time — reply to our text."}), 400
+        return jsonify({"success": True, "status": "later", "new_time": _time_part(new_dt)})
+    if choice == "uber":
+        credit = guest_take_uber(case, c)
+        return jsonify({"success": True, "status": "uber", "credit": credit, "links": rideshare_links(c)})
+    if choice == "wait":
+        return jsonify({"success": True, "status": "open"})
+    return jsonify({"success": False, "error": "Unknown choice."}), 400
+
+def app_driver_claim(customer_id):
+    """App: driver claims an unclaimed pickup with an ETA (minutes)."""
+    me = session.get("username")
+    drv = get_driver_record(me)
+    if not drv:
+        return jsonify({"success": False, "error": "Driver profile not found"}), 400
+    c = Customer.query.get_or_404(customer_id)
+    if c.status not in ("scheduled", "waitlist") or not c.needs_transport:
+        return jsonify({"success": False, "error": "This ride is no longer open."}), 400
+    if c.motorista and c.motorista not in NO_DRIVER_VALUES and c.motorista != drv.name:
+        return jsonify({"success": False, "error": f"{c.motorista} already took this one."}), 409
+    try:
+        eta = int(float(request.form.get("eta") or (request.get_json(silent=True) or {}).get("eta") or 0))
+    except (TypeError, ValueError):
+        eta = 0
+    if not 1 <= eta <= 120:
+        return jsonify({"success": False, "error": "Enter your ETA in minutes (1–120)."}), 400
+    claim_no_driver_ride(c, drv, eta)
+    return jsonify({"success": True, "driver": drv.name, "eta_min": eta})
 
 @app.route('/cadastrar_cep', methods=['POST'])
 def cadastrar_cep():
@@ -3401,7 +3725,7 @@ def _qa_login_enabled(phone):
     a, b = normalize_phone_e164(phone), normalize_phone_e164(QA_TEST_PHONE)
     return bool(a) and a == b
 # Code build marker — bump on each deploy so /api/app/ping confirms what's live.
-CODE_BUILD = "2026-11-21d-f1-guest-choice"
+CODE_BUILD = "2026-11-21e-no-driver-fallback"
 STAFF_OTP_PER_DAY = 8   # SMS codes per 24 h for numbers linked to staff accounts
 
 def _app_user_from_token():
@@ -6709,7 +7033,7 @@ def app_driver_board():
         if n:
             unread[str(p["id"])] = n
     data.update({"success": True, "notices": [n.to_dict() for n in notices], "unread_by_ride": unread,
-                 "now": vegas_time(datetime.utcnow())})
+                 "open_pickups": open_no_driver_rides(), "now": vegas_time(datetime.utcnow())})
     return jsonify(data)
 
 def _app_driver_route(path, view, methods=('POST',), with_id=True):
@@ -6721,6 +7045,7 @@ def _app_driver_route(path, view, methods=('POST',), with_id=True):
     app.add_url_rule(rule, _h.__name__, _h, methods=list(methods))
 
 _app_driver_route("enroute",        driver_enroute)
+_app_driver_route("claim",          app_driver_claim)
 _app_driver_route("imhere",         driver_imhere)
 _app_driver_route("pickup",         mark_picked_up)
 _app_driver_route("dropoff",        driver_dropoff)
@@ -8100,7 +8425,7 @@ def admin_guestlist():
         filter_type=filter_type, filter_club=filter_club,
         filter_date_iso=filter_date_iso, view_all=view_all,
         total=total, coming=coming, arrived=arrived, left=left_, left_own=left_own, no_show=no_show,
-        restriction=pickup_restriction_info(),
+        restriction=pickup_restriction_info(), nodriver=nodriver_policy(),
         vt=vegas_time
     )
 
@@ -9812,11 +10137,18 @@ def auto_assign_pending():
                 continue
             if (c.assign_note or "") != why:
                 c.assign_note = why[:200]
+            # Only a red flag counts: no driver NODRIVER_ALERT_MIN before the pickup
+            # (drivers log in late in the day — a 9 AM text about a 7 PM ride is noise).
             lvl = c.unassigned_alert_level or 0
-            if mins <= UNASSIGNED_URGENT_MIN and lvl < 2:
-                alerts.append((c, "urgent")); c.unassigned_alert_level = 2
-            elif mins <= 12 * 60 and lvl < 1:
-                alerts.append((c, "new")); c.unassigned_alert_level = 1
+            if mins <= nodriver_alert_min() and mins >= -30 and lvl < 2:
+                c.unassigned_alert_level = 2
+                db.session.commit()
+                try:
+                    open_no_driver_case(c, mins)
+                except Exception as e:
+                    db.session.rollback()
+                    print(f"[NO-DRIVER] case failed for ride {c.id}: {e}", flush=True)
+                continue
             db.session.commit()
             continue
 
@@ -9831,7 +10163,7 @@ def auto_assign_pending():
 
         # Assigned driver not working? Hand the ride to someone who is.
         if (AUTO_REASSIGN_OFFLINE and time.time() - _ENGINE_BOOT > BOOT_GRACE_SEC
-                and -30 <= mins <= REASSIGN_OFFLINE_LEAD_MIN and c.status == "scheduled"
+                and -30 <= mins <= max(REASSIGN_OFFLINE_LEAD_MIN, nodriver_alert_min()) and c.status == "scheduled"
                 and c.dispatch_status not in ("enroute", "arrived") and not c.driver_arrived_at
                 and not driver_on_duty(drv)):
             manual = (c.assign_note or "").startswith(("manual", "auto-reassigned"))
@@ -9842,7 +10174,7 @@ def auto_assign_pending():
                     reassign_ride(c, pick, prev_driver=drv,
                                   note=f"auto-reassigned from {drv.name} (not online)")
                     continue
-            if (c.unassigned_alert_level or 0) < 3:
+            if (c.unassigned_alert_level or 0) < 3 and mins <= nodriver_alert_min():
                 alerts.append((c, "offline")); c.unassigned_alert_level = 3
                 db.session.commit()
     _send_ops_alerts(alerts)
@@ -10400,6 +10732,7 @@ def run_tracker_tick():
                       ("AUTO-STATUS", auto_progress_rides),
                       ("FAILSAFE", auto_timeouts),
                       ("F1-CHOICE", pickup_choice_tick),
+                      ("NO-DRIVER", no_driver_case_tick),
                       ("NIGHT-CLOSE", auto_close_night),
                       ("GEO", backfill_ride_coords),        # slow part last
                       ("CLEANUP", _purge_old_here_photos)):

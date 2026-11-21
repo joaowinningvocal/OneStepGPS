@@ -13135,14 +13135,26 @@ function renderDriverBoard(){
     + ((b.notices||[]).length ? `<button class="adm-btn full" style="width:100%;margin-bottom:12px;" onclick="dismissNotices()">Got it</button>` : '');
 
   const list = document.getElementById('drvList');
+  // Unclaimed pickups minutes away (no driver): any driver can claim with an ETA.
+  const openHtml = (b.open_pickups||[]).length ? `<div class="drv-route drv-open">
+      <div class="drv-route-hd" style="color:#fb923c;">⚠ Needs a driver <span>${b.open_pickups.length} pickup${b.open_pickups.length===1?'':'s'} · tap Claim</span></div>
+      ${b.open_pickups.map(p=>`<div class="r-card open" onclick="claimRide(${p.id})">
+          <span class="r-badge rs-scheduled" style="background:#7c2d12;color:#fed7aa;">NO DRIVER</span>
+          <div class="r-time">${esc(p.time||'—')}</div>
+          <div class="r-name">${esc(p.nome||'Guest')}</div>
+          <div class="r-addr">${esc(p.endereco||'')} → ${esc(p.destination||'')}</div>
+          <div class="r-meta"><span>👥 <b>${p.guests||1}</b></span><span>since ${esc(p.since||'')}</span></div>
+          <button class="r-act" style="background:linear-gradient(135deg,#f97316,#c2410c);" onclick="event.stopPropagation();claimRide(${p.id})">✋ Claim · enter my ETA</button>
+        </div>`).join('')}
+    </div>` : '';
   if(!(b.pickups||[]).length){
     const step = !b.clocked_in ? `<button class="adm-btn pri" onclick="toggleClock()">● Clock in</button>`
                : !car ? `<button class="adm-btn pri" onclick="openCarSwitch()">🚘 Pick my car</button>` : '';
-    list.innerHTML = `<div class="drv-empty">No pickups on your board tonight.<br><br>Dispatch sends pickups to drivers who are <b>clocked in</b> with a <b>car</b>. New bookings appear here by themselves (this screen refreshes every 15 s).${step}</div>`;
+    list.innerHTML = openHtml + `<div class="drv-empty">No pickups on your board tonight.<br><br>Dispatch sends pickups to drivers who are <b>clocked in</b> with a <b>car</b>. New bookings appear here by themselves (this screen refreshes every 15 s).${step}</div>`;
     return;
   }
   const unread = b.unread_by_ride || {};
-  list.innerHTML = (b.routes||[]).map(r=>`
+  list.innerHTML = openHtml + (b.routes||[]).map(r=>`
     <div class="drv-route">
       <div class="drv-route-hd">→ ${esc(r.destination)} <span>${r.is_multi ? r.stops.length+' stops · ' : ''}${r.total_guests} guests</span></div>
       ${r.stops.map(p=>{
@@ -13203,6 +13215,17 @@ function openRide(id){
     </div>`);
 }
 
+async function claimRide(id){
+  const p = ((_drvBoard||{}).open_pickups||[]).find(x=>x.id===id); if(!p) return;
+  const raw = prompt(`Claim ${p.nome} (${p.time})?\n\nYour ETA to ${p.endereco} in minutes:`, '10');
+  if(raw === null) return;
+  const eta = parseInt(raw, 10);
+  if(!(eta >= 1 && eta <= 120)){ admToast('Enter your ETA in minutes (1–120)', true); return; }
+  const d = await driverPost(`/claim/${id}`, {eta});
+  if(!d.success){ admToast(d.error || "Couldn't claim it", true); loadDriverBoard(true); return; }
+  admToast(`✅ It's yours — guest told you're ${eta} min out`);
+  loadDriverBoard(true);
+}
 async function drvAction(path, fields, okMsg, id){
   const d = await driverPost(path, fields);
   if(!d.success){ admToast(d.error||'Could not do that.', true); return null; }
@@ -13561,7 +13584,7 @@ async function switchCar(carId, confirmed){
 }
 
 // Web bundle version — bump when www/ changes, so Profile shows which build is installed.
-const APP_BUNDLE = '2026.11.21';
+const APP_BUNDLE = '2026.11.21b';
 async function showVersion(){
   const el = document.getElementById('profVersion');
   if(!el) return;

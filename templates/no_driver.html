@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Your ride · ClubLifter</title>
+<link href="https://fonts.googleapis.com/css2?family=Syne:wght@700;800&family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+:root{ --bg:#08060f; --surf:#161129; --surf2:#1e1738; --bd:rgba(255,255,255,.08); --acc:#8a5cf6; --acc3:#a78bfa; --g:#22c55e; --t:#e8eaf0; --m:#9a92b0; }
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent;}
+body{background:var(--bg);color:var(--t);font-family:'DM Sans',sans-serif;min-height:100vh;}
+.hdr{display:flex;align-items:center;padding:14px 18px;padding-top:calc(14px + env(safe-area-inset-top));background:var(--surf);border-bottom:1px solid var(--bd);}
+.logo{font-family:'Syne',sans-serif;font-weight:800;font-size:1.15rem;}
+.logo span{color:var(--acc3);}
+.wrap{max-width:520px;margin:0 auto;padding:18px 16px calc(28px + env(safe-area-inset-bottom));}
+h1{font-family:'Syne',sans-serif;font-weight:800;font-size:1.4rem;letter-spacing:-.02em;line-height:1.15;margin-bottom:6px;}
+.sub{color:var(--m);font-size:.9rem;line-height:1.45;margin-bottom:14px;}
+.ride{background:var(--surf);border:1px solid var(--bd);border-radius:14px;padding:12px 14px;margin-bottom:16px;font-size:.9rem;line-height:1.5;}
+.lbl{font-size:.74rem;letter-spacing:.08em;text-transform:uppercase;color:var(--m);margin:0 0 8px 2px;font-weight:700;}
+.opt{display:block;width:100%;text-align:left;background:var(--surf);border:1.5px solid var(--bd);border-radius:14px;padding:14px;margin-bottom:10px;color:var(--t);font:inherit;cursor:pointer;}
+.opt b{display:block;font-size:1rem;margin-bottom:3px;}
+.opt small{color:var(--m);font-size:.82rem;line-height:1.4;display:block;}
+.opt.pri{border-color:var(--acc);}
+.opt:disabled{opacity:.55;}
+.later{display:none;gap:8px;margin:-4px 0 12px;}
+.later.show{display:flex;}
+.later button{flex:1;background:var(--surf2);border:1.5px solid var(--bd);border-radius:12px;padding:12px 4px;color:var(--t);font:inherit;font-weight:700;}
+.done{display:none;background:rgba(34,197,94,.12);border:1px solid rgba(34,197,94,.5);border-radius:14px;padding:14px;margin-bottom:16px;line-height:1.5;}
+.done.show{display:block;}
+.done b{color:#86efac;}
+.done a{color:#c4b5fd;word-break:break-all;}
+.eta{background:rgba(138,92,246,.12);border:1px solid rgba(138,92,246,.45);border-radius:14px;padding:12px 14px;margin-bottom:16px;line-height:1.5;}
+.eta b{font-family:'Syne',sans-serif;font-size:1.3rem;}
+.err{display:none;color:#fca5a5;font-size:.85rem;margin-bottom:12px;}
+.foot{color:var(--m);font-size:.8rem;line-height:1.5;margin-top:14px;}
+.rs{display:flex;gap:8px;margin-top:10px;}
+.rs a{flex:1;text-align:center;background:#000;color:#fff;border-radius:12px;padding:12px;text-decoration:none;font-weight:700;border:1px solid var(--bd);}
+.rs a.lyft{background:#ff00bf;}
+</style>
+</head>
+<body>
+<div class="hdr"><div class="logo">Club<span>Lifter</span></div></div>
+<div class="wrap">
+{% if not found %}
+  <h1>This link isn't valid</h1>
+  <div class="sub">Reply to our text and we'll sort it out.</div>
+{% else %}
+  <h1 id="h1">{% if status == 'open' %}Hi {{ guest_name }}, your driver is running behind{% elif status == 'driver' %}Your driver is on the way{% elif status == 'later' %}Pickup moved to {{ new_time }}{% elif status == 'uber' %}Your ride is on you tonight, credit's on us{% else %}All set{% endif %}</h1>
+  <div class="sub" id="sub">{% if status == 'open' %}We're confirming a new arrival time right now. You can wait for the update, move your pickup later, or take an Uber and get <b>${{ '%g'|format(credit) }} in club credit</b>.{% elif status == 'driver' %}{{ driver }} is about {{ eta }} minutes out.{% elif status == 'later' %}We'll text you your driver's details shortly.{% elif status == 'uber' %}Show our text at the door for your ${{ '%g'|format(credit) }} club credit.{% else %}This ride has been taken care of.{% endif %}</div>
+  <div class="ride"><b>Your ride:</b> {{ when }}{% if destination %} → {{ destination }}{% endif %}<br><b>Pickup:</b> {{ pickup }}</div>
+  <div class="eta" id="eta" style="{% if status != 'driver' %}display:none{% endif %}">🚗 <b id="etaDriver">{{ driver }}</b> is on the way{% if eta %}, about <b id="etaMin">{{ eta }}</b> min{% endif %}.{% if track %} <a href="{{ track }}" style="color:#c4b5fd">Track live</a>{% endif %}</div>
+  <div class="done{% if status in ('later','uber') %} show{% endif %}" id="done">
+    {% if status == 'later' %}<b>New pickup time:</b> {{ new_time }}. We'll text you when your driver is assigned.{% elif status == 'uber' %}<b>${{ '%g'|format(credit) }} club credit</b> is yours tonight. Book your ride:<div class="rs"><a href="{{ links.uber }}">Uber</a><a class="lyft" href="{{ links.lyft }}">Lyft</a></div>{% endif %}
+  </div>
+  <div class="err" id="err"></div>
+  <div id="opts" style="{% if status != 'open' %}display:none{% endif %}">
+    <div class="lbl">What would you like to do?</div>
+    <button class="opt pri" onclick="choose('wait')"><b>⏳ I'll wait</b><small>We'll text you the driver's name and ETA as soon as one is confirmed. This page updates by itself.</small></button>
+    <button class="opt" onclick="toggleLater()"><b>🕐 Pick me up a bit later</b><small>Move your pickup 15 to 60 minutes later and we'll send a driver then.</small></button>
+    <div class="later" id="later">{% for mnt in later_options %}<button onclick="choose('later', {{ mnt }})">+{{ mnt }} min</button>{% endfor %}</div>
+    <button class="opt" onclick="choose('uber')"><b>🚕 I'll take an Uber</b><small>We'll send you Uber and Lyft links with your pickup and destination filled in, and you get <b>${{ '%g'|format(credit) }} in club credit</b> at the door.</small></button>
+  </div>
+  <div class="foot">Questions? Just reply to our text.</div>
+{% endif %}
+</div>
+<script>
+const TOKEN = location.pathname.split('/')[2];
+function toggleLater(){ document.getElementById('later').classList.toggle('show'); }
+async function choose(choice, minutes){
+  const err = document.getElementById('err'); err.style.display='none';
+  document.querySelectorAll('#opts button').forEach(b=>b.disabled=true);
+  try{
+    const fd = new FormData(); fd.append('choice', choice); if(minutes) fd.append('minutes', minutes);
+    const d = await (await fetch('/w/'+TOKEN+'/choose', {method:'POST', body:fd})).json();
+    if(!d.success) throw new Error(d.error||'Something went wrong');
+    if(choice === 'wait'){ document.getElementById('sub').innerHTML = "Thanks for waiting — we'll text you the driver's ETA the moment it's confirmed. Keep this page open, it updates by itself."; document.querySelectorAll('#opts button').forEach(b=>b.disabled=false); return; }
+    document.getElementById('opts').style.display='none';
+    const done = document.getElementById('done'); done.classList.add('show');
+    if(d.status === 'later'){ document.getElementById('h1').innerText = 'Pickup moved to ' + d.new_time; document.getElementById('sub').innerText = "We'll text you your driver's details shortly."; done.innerHTML = '<b>New pickup time:</b> ' + d.new_time + '. We just texted you a confirmation.'; }
+    if(d.status === 'uber'){ document.getElementById('h1').innerText = "Your ride is on you tonight, credit's on us"; document.getElementById('sub').innerText = 'Show our text at the door for your $' + d.credit + ' club credit.'; done.innerHTML = '<b>$' + d.credit + ' club credit</b> is yours tonight. Book your ride:<div class="rs"><a href="' + d.links.uber + '">Uber</a><a class="lyft" href="' + d.links.lyft + '">Lyft</a></div>'; }
+  }catch(e){ err.innerText = e.message; err.style.display='block'; document.querySelectorAll('#opts button').forEach(b=>b.disabled=false); }
+}
+async function poll(){
+  try{
+    const d = await (await fetch('/w/'+TOKEN+'/data')).json();
+    if(d.status === 'driver' && d.driver){
+      document.getElementById('opts').style.display='none';
+      document.getElementById('h1').innerText = 'Your driver is on the way';
+      document.getElementById('sub').innerText = d.driver + (d.eta_min ? ' is about ' + d.eta_min + ' minutes out.' : ' is on the way.') + (d.car ? ' Look for a ' + d.car + '.' : '');
+      const e = document.getElementById('eta'); e.style.display='block';
+      e.innerHTML = '🚗 <b>' + d.driver + '</b> is on the way' + (d.eta_min ? ', about <b>' + d.eta_min + '</b> min' : '') + '.' + (d.track ? ' <a href="' + d.track + '" style="color:#c4b5fd">Track live</a>' : '');
+      return;
+    }
+  }catch(e){}
+  setTimeout(poll, 10000);
+}
+{% if found and status == 'open' %}setTimeout(poll, 10000);{% endif %}
+</script>
+</body>
+</html>

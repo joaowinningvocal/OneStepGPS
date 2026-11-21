@@ -249,6 +249,10 @@
         <button class="btn-add" style="background:linear-gradient(135deg,#f97316,#c2410c);" onclick="f1Review()">Review affected pickups <span id="f1Count"></span></button>
     </div>
     {% endif %}
+    <div id="ndBanner" style="background:rgba(138,92,246,.10);border:1px solid rgba(138,92,246,.4);border-radius:14px;padding:11px 16px;margin-bottom:14px;font-size:.82rem;line-height:1.45;color:var(--m2);display:flex;gap:12px;align-items:center;flex-wrap:wrap;">
+        <div style="flex:1;min-width:240px;"><b style="color:var(--t);">🚨 No-driver fallback:</b> if a pickup still has no driver <b id="ndMin">{{ nodriver.alert_min if nodriver else 10 }}</b> min before its time, ops is texted, the guest gets wait / later / Uber (<b>$<span id="ndCredit">{{ '%g'|format(nodriver.uber_credit) if nodriver else 25 }}</span></b> club credit) and on-duty drivers are pinged to claim it with an ETA.</div>
+        <button class="btn-add" style="background:linear-gradient(135deg,#8a5cf6,#6d28d9);" onclick="ndOpen()">Settings & cases <span id="ndCount"></span></button>
+    </div>
     <!-- STATS -->
     <div class="stats">
         <div class="stat total"><div class="stat-v" id="statTotal">{{ total }}</div><div class="stat-l">📋 Total Guests</div></div>
@@ -425,6 +429,22 @@
     </div>
 </div>
 
+<div class="cl-modal" id="ndModal" onclick="if(event.target===this)this.classList.remove('open')">
+    <div class="cl-modal-card" style="max-width:900px;width:95%;">
+        <h3>🚨 No-driver fallback</h3>
+        <p style="font-size:.82rem;color:var(--m2);">When a pickup has no driver this close to its time: ops text + guest options (wait / later / Uber with club credit) + on-duty drivers pinged to claim with an ETA. Any outcome texts ops "crisis averted".</p>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:14px;">
+            <label style="font-size:.78rem;color:var(--m2);">Alert when no driver</label>
+            <input type="number" id="ndAlertMin" class="fc" style="width:80px;" min="1" max="180"> <span style="font-size:.78rem;color:var(--m2);">min before pickup</span>
+            <label style="font-size:.78rem;color:var(--m2);margin-left:10px;">Uber club credit $</label>
+            <input type="number" id="ndUberCredit" class="fc" style="width:90px;" min="0" step="1">
+            <button class="btn-e" onclick="ndSave()">Save</button>
+            <span style="font-size:.74rem;color:var(--m2);">ops texts go to: <span id="ndOps"></span></span>
+        </div>
+        <div id="ndBody" style="overflow-x:auto;"></div>
+        <div style="display:flex;justify-content:flex-end;margin-top:14px;"><button class="mb mb-cancel" onclick="document.getElementById('ndModal').classList.remove('open')">Close</button></div>
+    </div>
+</div>
 <div class="cl-modal" id="f1Modal" onclick="if(event.target===this)this.classList.remove('open')">
     <div class="cl-modal-card" style="max-width:900px;width:95%;">
         <h3>🏁 F1 road closures — affected pickups</h3>
@@ -503,7 +523,25 @@ async function f1SetUntil(){
     if(!d.success){ toast(d.error||'Could not save', false); return; }
     toast(d.active ? 'Restriction active through ' + d.until : 'Restriction turned off'); setTimeout(()=>location.reload(), 800);
 }
-document.addEventListener('DOMContentLoaded', ()=>{ if(document.getElementById('f1Banner')) f1Load(true); });
+// ── No-driver fallback: settings + cases ──
+const ND_LABEL = {open:'⏳ open — waiting', driver:'✅ driver claimed', later:'🕐 guest picked later', uber:'🚕 guest took Uber', closed:'closed'};
+async function ndOpen(){
+    let d; try{ d = await (await fetch('/admin/no-driver-policy')).json(); }catch(e){ toast('Could not load', false); return; }
+    document.getElementById('ndAlertMin').value = d.alert_min; document.getElementById('ndUberCredit').value = d.uber_credit;
+    document.getElementById('ndOps').innerText = (d.ops_numbers||[]).join(', ') || 'OPS_ALERT_NUMBERS not set';
+    const rows = (d.cases||[]).map(c=>`<tr><td><b>${c.name}</b><br><small style="color:var(--m2)">${c.time||''} · ${c.destination||''}</small></td><td style="font-size:.78rem;">${c.pickup||''}</td><td>${ND_LABEL[c.status]||c.status}${c.driver?' · '+c.driver:''}${c.eta_min?' · ETA '+c.eta_min+' min':''}${c.new_time?' · '+c.new_time:''}${c.status==='uber'?' · $'+c.credit+' credit':''}<br><small style="color:var(--m2)">opened ${c.opened_at||''}${c.resolved_at?' · resolved '+c.resolved_at:''}${c.pinged?' · pinged '+c.pinged:''}</small></td><td><a href="${c.link}" target="_blank" style="font-size:.76rem;">guest page ↗</a></td></tr>`).join('');
+    document.getElementById('ndBody').innerHTML = rows ? `<table style="width:100%;font-size:.84rem;"><thead><tr><th>Guest</th><th>Pickup</th><th>Outcome</th><th></th></tr></thead><tbody>${rows}</tbody></table>` : `<div class="empty">No no-driver cases in the last 36 hours.</div>`;
+    document.getElementById('ndModal').classList.add('open');
+}
+async function ndSave(){
+    const fd = new FormData(); fd.append('alert_min', document.getElementById('ndAlertMin').value); fd.append('uber_credit', document.getElementById('ndUberCredit').value);
+    const d = await (await fetch('/admin/no-driver-policy', {method:'POST', body:fd})).json();
+    if(!d.success){ toast(d.error||'Could not save', false); return; }
+    document.getElementById('ndMin').innerText = d.alert_min; document.getElementById('ndCredit').innerText = d.uber_credit;
+    toast('Saved: alert ' + d.alert_min + ' min before · $' + d.uber_credit + ' Uber credit');
+}
+document.addEventListener('DOMContentLoaded', ()=>{ if(document.getElementById('f1Banner')) f1Load(true);
+    fetch('/admin/no-driver-policy').then(r=>r.json()).then(d=>{ const n=(d.cases||[]).filter(c=>c.status==='open').length; const el=document.getElementById('ndCount'); if(el) el.innerText = n ? '(' + n + ' open)' : ''; }).catch(()=>{}); });
 function toast(m, ok=true){const t=document.getElementById('toast');t.style.display='block';t.style.background=ok?'#16a34a':'#dc2626';t.style.color='#fff';t.innerText=m;setTimeout(()=>t.style.display='none',2500);}
 
 // ── Reschedule pickup time ──
