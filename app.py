@@ -2154,7 +2154,8 @@ def affected_pickups():
         near = nearest_allowed_pickup(lat, lng)
         out.append({"id": c.id, "name": c.nome, "phone": c.phone, "time": c.pickup_datetime,
                     "destination": c.destination, "pickup": c.endereco,
-                    "driver": c.motorista or "", "suggest": near["name"], "suggest_address": near["address"]})
+                    "driver": c.motorista or "", "suggest": near["name"], "suggest_address": near["address"],
+                    "choice": _choice_summary(choice_for(c))})
     return out
 
 @app.route('/admin/pickup-restriction', methods=['GET', 'POST'])
@@ -2187,29 +2188,254 @@ def admin_pickup_reroute(customer_id):
         return jsonify({"success": False, "error": "Unauthorized"}), 401
     c = Customer.query.get_or_404(customer_id)
     want = (request.form.get("to") or (request.get_json(silent=True) or {}).get("to") or "").strip()
-    spot = next((a for a in PICKUP_RESTRICTION["allowed"] if a["name"].lower() == want.lower()), None)
+    spot = _allowed_spot(want)
     if not spot:
         lat, lng = _pickup_latlng(c)
         if lat is None:
             return jsonify({"success": False, "error": "Pick one of the allowed spots."}), 400
         spot = nearest_allowed_pickup(lat, lng)
-    old = c.endereco
-    c.endereco = f"{spot['name']}, {spot['address']}"
-    c.pickup_lat, c.pickup_lng = spot["lat"], spot["lng"]
-    note = f"{PICKUP_RESTRICTION['name']}: pickup moved from {old} to {spot['name']}"
-    c.details = (note + (" — " + c.details if c.details else ""))[:500]
-    reset_ride_tracking(c, address_changed=True)
-    db.session.commit()
     who = session.get("username", "")
-    log_event(c, "edit", note + f" by {who}", actor=f"dispatch:{who}")
+    move_pickup_to_spot(c, spot, actor=f"dispatch:{who}", via="dispatch")
     t = _time_part(c.pickup_datetime)
     send_sms_many(c.get_phones() or [c.phone],
                   f"Hi {c.nome}! Due to F1 road closures your ClubLifter pickup{(' at ' + t) if t else ''} "
                   f"has moved to {spot['name']} ({spot['address']}). Your driver will meet you there. "
                   f"Reply here with any questions.")
-    fire_webhook({"type": "pickup_edited", "customer_id": c.id, "customer_name": c.nome,
-                  "changed_by": who, "reason": PICKUP_RESTRICTION["name"], "new_pickup": c.endereco})
     return jsonify({"success": True, "pickup": c.endereco, "spot": spot["name"]})
+
+# ── Guest-chosen pickup spot ──────────────────────────────────────────────────
+# Instead of dispatch picking the new spot, the guest gets a text with a link
+# (/p/<token>) listing the allowed spots, closest first. One tap moves the
+# booking, texts a confirmation to the guest and a heads-up to the driver.
+# A numeric SMS reply works too once Telnyx posts inbound messages to
+# /telnyx/sms. No answer → one reminder after PICKUP_CHOICE_REMIND_MIN, and
+# PICKUP_CHOICE_AUTO_BEFORE_H hours before pickup the system moves them to the
+# closest spot and tells them (they can still change it from the link).
+class PickupChoice(db.Model):
+    __tablename__ = "pickup_choice"
+    id          = db.Column(db.Integer, primary_key=True)
+    customer_id = db.Column(db.Integer, index=True)
+    token       = db.Column(db.String(24), unique=True, index=True)
+    status      = db.Column(db.String(16), default="pending")   # pending | chosen | auto | done
+    spot        = db.Column(db.String(80), default="")
+    via         = db.Column(db.String(16), default="")           # link | sms | auto | dispatch
+    created_at  = db.Column(db.DateTime, default=datetime.utcnow)
+    reminded_at = db.Column(db.DateTime, nullable=True)
+    resolved_at = db.Column(db.DateTime, nullable=True)
+    asked_by    = db.Column(db.String(80), default="")
+
+PICKUP_CHOICE_REMIND_MIN   = 45   # nudge the guest once if there's no answer after this
+PICKUP_CHOICE_AUTO_BEFORE_H = 2   # ...and move them to the closest spot this long before pickup
+
+def _allowed_spot(name):
+    name = (name or "").strip().lower()
+    return next((a for a in PICKUP_RESTRICTION["allowed"] if a["name"].lower() == name), None)
+
+def _choice_options(c):
+    """Allowed spots, closest to the booked pickup first."""
+    lat, lng = _pickup_latlng(c)
+    opts = [dict(a) for a in PICKUP_RESTRICTION["allowed"]]
+    if lat is not None:
+        for a in opts:
+            a["miles"] = round(calcular_distancia(lat, lng, a["lat"], a["lng"]), 1)
+        opts.sort(key=lambda a: a["miles"])
+    return opts
+
+def _short_place(addr):
+    return (addr or "").split(",")[0].strip()[:40]
+
+def _at_time(c):
+    t = _time_part(c.pickup_datetime)
+    return f" at {t}" if t else ""
+
+def choice_link(ch):
+    return f"{PUBLIC_BASE_URL}/p/{ch.token}"
+
+def choice_for(c):
+    return PickupChoice.query.filter_by(customer_id=c.id).order_by(PickupChoice.id.desc()).first()
+
+def move_pickup_to_spot(c, spot, actor="", via="dispatch"):
+    """Move a booking to an allowed spot (exact coords, no re-geocode), re-arm
+    tracking, log it, update the choice record and text the assigned driver."""
+    old = c.endereco
+    c.endereco = f"{spot['name']}, {spot['address']}"
+    c.pickup_lat, c.pickup_lng = spot["lat"], spot["lng"]
+    note = f"{PICKUP_RESTRICTION['name']}: pickup moved from {old} to {spot['name']}"
+    if not (c.details or "").startswith(PICKUP_RESTRICTION['name'] + ":"):
+        c.details = (note + (" — " + c.details if c.details else ""))[:500]
+    else:
+        c.details = (note + " — " + c.details.split(" — ", 1)[1] if " — " in c.details else note)[:500]
+    reset_ride_tracking(c)
+    ch = choice_for(c)
+    if ch:
+        ch.status = "auto" if via == "auto" else "chosen"
+        ch.spot = spot["name"]; ch.via = via; ch.resolved_at = datetime.utcnow()
+    db.session.commit()
+    log_event(c, "edit", note + f" ({via})", actor=actor or via)
+    if c.motorista_phone and c.motorista:
+        send_sms_bg(c.motorista_phone,
+                    f"ClubLifter: {c.nome}'s pickup{_at_time(c)} moved to {spot['name']} ({spot['address']}) "
+                    f"because of the F1 closures. Your board is updated.")
+    fire_webhook({"type": "pickup_edited", "customer_id": c.id, "customer_name": c.nome,
+                  "changed_by": actor or via, "reason": PICKUP_RESTRICTION["name"], "new_pickup": c.endereco})
+    print(f"[F1-CHOICE] #{c.id} {c.nome} -> {spot['name']} via {via}", flush=True)
+    return note
+
+def start_pickup_choice(c, asked_by=""):
+    """Text the guest the options link (idempotent: re-sends if already pending)."""
+    ch = choice_for(c)
+    if not ch or ch.status != "pending":
+        ch = PickupChoice(customer_id=c.id, token=_gen_track_token(12), asked_by=asked_by)
+        db.session.add(ch)
+        db.session.commit()
+    opts = _choice_options(c)
+    first = opts[0]
+    send_sms_many(c.get_phones() or [c.phone],
+                  f"Hi {c.nome}! Due to F1 road closures our drivers can't reach {_short_place(c.endereco)} "
+                  f"for your ClubLifter pickup{_at_time(c)}. Please choose a new pickup spot here: {choice_link(ch)} "
+                  f"Closest to you: {first['name']}. If we don't hear back we'll move you there "
+                  f"{PICKUP_CHOICE_AUTO_BEFORE_H} hours before pickup.")
+    log_event(c, "edit", f"{PICKUP_RESTRICTION['name']}: guest texted the pickup options ({choice_link(ch)})",
+              actor=asked_by or "dispatch")
+    print(f"[F1-CHOICE] asked #{c.id} {c.nome} -> {choice_link(ch)}", flush=True)
+    return ch
+
+def apply_pickup_choice(ch, spot, via):
+    c = Customer.query.get(ch.customer_id)
+    if not c:
+        return None
+    move_pickup_to_spot(c, spot, actor=f"guest:{via}", via=via)
+    send_sms_many(c.get_phones() or [c.phone],
+                  f"Got it, {c.nome}! Your ClubLifter pickup{_at_time(c)} is now at {spot['name']} "
+                  f"({spot['address']}). Your driver will meet you there. Need to change it? {choice_link(ch)}")
+    return c
+
+def _choice_summary(ch):
+    if not ch:
+        return None
+    return {"status": ch.status, "spot": ch.spot, "via": ch.via, "link": choice_link(ch),
+            "asked_at": ch.created_at.isoformat() + "Z" if ch.created_at else "",
+            "reminded": bool(ch.reminded_at)}
+
+def pickup_choice_tick():
+    """Background: remind guests who haven't answered, and move them automatically
+    shortly before pickup. Runs inside the tracker tick."""
+    if not pickup_restriction_active():
+        return
+    now_v = vegas_naive_now()
+    for ch in PickupChoice.query.filter_by(status="pending").all():
+        c = Customer.query.get(ch.customer_id)
+        if not c or c.status not in ("scheduled", "waitlist") or not c.needs_transport:
+            ch.status = "done"; ch.resolved_at = datetime.utcnow(); db.session.commit(); continue
+        lat, lng = _pickup_latlng(c)
+        if lat is not None and pickup_allowed(lat, lng):
+            ch.status = "done"; ch.resolved_at = datetime.utcnow(); db.session.commit(); continue  # moved some other way
+        pdt = parse_pickup_datetime(c.pickup_datetime)
+        if pdt and now_v >= pdt - timedelta(hours=PICKUP_CHOICE_AUTO_BEFORE_H):
+            spot = _choice_options(c)[0]
+            move_pickup_to_spot(c, spot, actor="system:f1-auto", via="auto")
+            send_sms_many(c.get_phones() or [c.phone],
+                          f"Hi {c.nome}! We didn't hear back, so because of the F1 road closures your ClubLifter "
+                          f"pickup{_at_time(c)} is now at {spot['name']} ({spot['address']}). Your driver will "
+                          f"meet you there. Prefer a different spot? {choice_link(ch)}")
+            continue
+        if ch.reminded_at is None and datetime.utcnow() - (ch.created_at or datetime.utcnow()) >= timedelta(minutes=PICKUP_CHOICE_REMIND_MIN):
+            ch.reminded_at = datetime.utcnow(); db.session.commit()   # mark first: never double-remind
+            first = _choice_options(c)[0]
+            send_sms_many(c.get_phones() or [c.phone],
+                          f"Hi {c.nome}, quick reminder from ClubLifter: please choose your new pickup spot for "
+                          f"your ride{_at_time(c)}: {choice_link(ch)} If we don't hear back we'll use {first['name']} "
+                          f"{PICKUP_CHOICE_AUTO_BEFORE_H} hours before pickup.")
+            print(f"[F1-CHOICE] reminded #{c.id} {c.nome}", flush=True)
+
+@app.route('/admin/pickup-restriction/ask/<int:customer_id>', methods=['POST'])
+def admin_pickup_ask(customer_id):
+    """Text the guest the options link instead of moving them ourselves."""
+    if not can_dispatch():
+        return jsonify({"success": False, "error": "Unauthorized"}), 401
+    c = Customer.query.get_or_404(customer_id)
+    ch = start_pickup_choice(c, asked_by=session.get("username", ""))
+    return jsonify({"success": True, "link": choice_link(ch), "choice": _choice_summary(ch)})
+
+@app.route('/admin/pickup-restriction/ask-all', methods=['POST'])
+def admin_pickup_ask_all():
+    """Text every affected guest who hasn't been asked yet. Form/JSON 'skip': ids to leave alone."""
+    if not can_dispatch():
+        return jsonify({"success": False, "error": "Unauthorized"}), 401
+    raw = request.form.get("skip") if request.form else None
+    if raw is None:
+        raw = (request.get_json(silent=True) or {}).get("skip", "")
+    skip = {int(x) for x in str(raw or "").replace(" ", "").split(",") if x.strip().isdigit()}
+    asked = []
+    for a in affected_pickups():
+        if a["id"] in skip or (a.get("choice") or {}).get("status") == "pending":
+            continue
+        c = Customer.query.get(a["id"])
+        if c:
+            start_pickup_choice(c, asked_by=session.get("username", ""))
+            asked.append({"id": c.id, "name": c.nome})
+    return jsonify({"success": True, "asked": asked})
+
+@app.route('/p/<token>')
+def pickup_choice_page(token):
+    ch = PickupChoice.query.filter_by(token=token).first()
+    c = Customer.query.get(ch.customer_id) if ch else None
+    if not ch or not c:
+        return render_template('pickup_choice.html', found=False), 404
+    opts = _choice_options(c)
+    current = _short_place(c.endereco)
+    return render_template('pickup_choice.html', found=True, token=token, guest_name=c.nome or "there",
+                           when=c.pickup_datetime or "", destination=c.destination or "", current=current,
+                           current_full=c.endereco or "", options=opts, chosen=ch.spot or "",
+                           status=ch.status, expired=(c.status not in ("scheduled", "waitlist")),
+                           auto_hours=PICKUP_CHOICE_AUTO_BEFORE_H, notice=PICKUP_RESTRICTION["notice"])
+
+@app.route('/p/<token>/choose', methods=['POST'])
+def pickup_choice_choose(token):
+    ch = PickupChoice.query.filter_by(token=token).first()
+    c = Customer.query.get(ch.customer_id) if ch else None
+    if not ch or not c:
+        return jsonify({"success": False, "error": "This link is no longer valid."}), 404
+    if c.status not in ("scheduled", "waitlist"):
+        return jsonify({"success": False, "error": "This ride is no longer active."}), 400
+    want = (request.form.get("spot") or (request.get_json(silent=True) or {}).get("spot") or "")
+    spot = _allowed_spot(want)
+    if not spot:
+        return jsonify({"success": False, "error": "Please pick one of the listed spots."}), 400
+    apply_pickup_choice(ch, spot, via="link")
+    return jsonify({"success": True, "spot": spot["name"], "address": spot["address"], "pickup": c.endereco})
+
+@app.route('/telnyx/sms', methods=['POST'])
+def telnyx_inbound_sms():
+    """Telnyx inbound-message webhook. A pending guest who replies with a number
+    (1-5, the order shown in their link) gets moved to that spot. Anything else
+    is just acknowledged. Set this URL on the Telnyx messaging profile."""
+    body = request.get_json(silent=True) or {}
+    data = body.get("data") or body
+    payload = data.get("payload") or data
+    if (data.get("event_type") or payload.get("direction") or "inbound") not in ("message.received", "inbound"):
+        return jsonify({"ok": True, "ignored": "not inbound"})
+    frm = payload.get("from") or {}
+    sender = frm.get("phone_number") if isinstance(frm, dict) else frm
+    text = (payload.get("text") or "").strip()
+    e164 = normalize_phone_e164(sender or "")
+    m = re.match(r"^\s*(\d)\b", text)
+    if not e164 or not m:
+        return jsonify({"ok": True, "ignored": "no choice"})
+    n = int(m.group(1))
+    for ch in PickupChoice.query.filter(PickupChoice.status.in_(("pending", "chosen", "auto"))).order_by(PickupChoice.id.desc()).all():
+        c = Customer.query.get(ch.customer_id)
+        if not c or c.status not in ("scheduled", "waitlist"):
+            continue
+        if e164 not in {normalize_phone_e164(ph) for ph in (c.get_phones() or [c.phone]) if ph}:
+            continue
+        opts = _choice_options(c)
+        if not 1 <= n <= len(opts):
+            send_sms_bg(sender, f"Please reply with a number from 1 to {len(opts)}, or tap {choice_link(ch)}")
+            return jsonify({"ok": True, "asked_again": True})
+        apply_pickup_choice(ch, opts[n - 1], via="sms")
+        return jsonify({"ok": True, "moved": c.id, "spot": opts[n - 1]["name"]})
+    return jsonify({"ok": True, "ignored": "no pending choice for this number"})
 
 @app.route('/cadastrar_cep', methods=['POST'])
 def cadastrar_cep():
@@ -3175,7 +3401,7 @@ def _qa_login_enabled(phone):
     a, b = normalize_phone_e164(phone), normalize_phone_e164(QA_TEST_PHONE)
     return bool(a) and a == b
 # Code build marker — bump on each deploy so /api/app/ping confirms what's live.
-CODE_BUILD = "2026-11-21c-driver-only"
+CODE_BUILD = "2026-11-21d-f1-guest-choice"
 STAFF_OTP_PER_DAY = 8   # SMS codes per 24 h for numbers linked to staff accounts
 
 def _app_user_from_token():
@@ -10173,6 +10399,7 @@ def run_tracker_tick():
                       ("ASSIGN", auto_assign_pending),
                       ("AUTO-STATUS", auto_progress_rides),
                       ("FAILSAFE", auto_timeouts),
+                      ("F1-CHOICE", pickup_choice_tick),
                       ("NIGHT-CLOSE", auto_close_night),
                       ("GEO", backfill_ride_coords),        # slow part last
                       ("CLEANUP", _purge_old_here_photos)):

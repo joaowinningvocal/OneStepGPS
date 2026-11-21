@@ -464,9 +464,14 @@ async function f1Load(silent){
 async function f1Review(){
     const d = await f1Load(); if(!d) return;
     const opts = d.allowed.map(a=>`<option value="${a.name}">${a.name}</option>`).join('');
-    const rows = (d.affected||[]).map(r=>`<tr id="f1r${r.id}"><td><b>${r.name}</b><br><small style="color:var(--m2)">${r.time||''} · ${r.destination||''}${r.driver?' · '+r.driver:''}</small></td><td style="font-size:.78rem;">${r.pickup||''}</td><td><select class="fs" id="f1to${r.id}" style="min-width:190px;">${opts}</select></td><td><button class="btn-e" onclick="f1Move(${r.id})">Move + text guest</button></td></tr>`).join('');
+    const state = r => {
+        const c = r.choice; if(!c) return '';
+        if(c.status === 'pending') return `<div style="color:#fdba74;font-size:.76rem;margin-top:4px;">✉️ guest texted the options · waiting${c.reminded?' · reminded':''}</div>`;
+        return `<div style="color:var(--m2);font-size:.76rem;margin-top:4px;">guest chose ${c.spot||'—'} (${c.via})</div>`;
+    };
+    const rows = (d.affected||[]).map(r=>`<tr id="f1r${r.id}"><td><b>${r.name}</b><br><small style="color:var(--m2)">${r.time||''} · ${r.destination||''}${r.driver?' · '+r.driver:''}</small>${state(r)}</td><td style="font-size:.78rem;">${r.pickup||''}</td><td><select class="fs" id="f1to${r.id}" style="min-width:190px;">${opts}</select></td><td style="white-space:nowrap;"><button class="btn-e" onclick="f1Ask(${r.id})" title="Text the guest a link with the open spots; they pick, the system moves the booking. Reminder after 45 min, auto-move 2 h before pickup.">${r.choice&&r.choice.status==='pending'?'Text again':'Let guest choose'}</button> <button class="btn-d" onclick="f1Move(${r.id})" title="Move it now to the spot on the left and text the guest">Move now</button></td></tr>`).join('');
     const box = document.getElementById('f1Modal'); const body = document.getElementById('f1Body');
-    body.innerHTML = rows ? `<table style="width:100%;font-size:.84rem;"><thead><tr><th>Guest</th><th>Current pickup</th><th>Move to</th><th></th></tr></thead><tbody>${rows}</tbody></table>`
+    body.innerHTML = rows ? `<div style="font-size:.8rem;color:var(--m2);margin-bottom:8px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;"><span><b>Let guest choose</b> texts a link with the open spots (closest first). No answer → reminder after 45 min, then moved to the closest spot 2 h before pickup.</span><button class="btn-e" onclick="f1AskAll()">Text all who weren't asked</button></div><table style="width:100%;font-size:.84rem;"><thead><tr><th>Guest</th><th>Current pickup</th><th>Move to</th><th></th></tr></thead><tbody>${rows}</tbody></table>`
                           : `<div class="empty">No booked pickups in the closed area right now. New bookings are checked automatically.</div>`;
     (d.affected||[]).forEach(r=>{ const sel = document.getElementById('f1to'+r.id); if(sel && r.suggest) sel.value = r.suggest; });
     document.getElementById('f1Until').value = d.until || '';
@@ -480,6 +485,17 @@ async function f1Move(id){
     toast('Moved to ' + d.spot + ' — guest texted');
     const tr = document.getElementById('f1r'+id); if(tr) tr.remove();
     f1Load(true);
+}
+async function f1Ask(id){
+    const d = await (await fetch('/admin/pickup-restriction/ask/'+id, {method:'POST'})).json();
+    if(!d.success){ toast(d.error||'Could not text the guest', false); return; }
+    toast('Options texted to the guest'); f1Review();
+}
+async function f1AskAll(){
+    if(!confirm('Text the options link to every affected guest who was not asked yet?')) return;
+    const d = await (await fetch('/admin/pickup-restriction/ask-all', {method:'POST'})).json();
+    if(!d.success){ toast(d.error||'Could not text', false); return; }
+    toast((d.asked||[]).length + ' guest(s) texted'); f1Review();
 }
 async function f1SetUntil(){
     const fd = new FormData(); fd.append('until', document.getElementById('f1Until').value);
