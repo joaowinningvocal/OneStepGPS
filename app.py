@@ -1753,7 +1753,9 @@ def _build_flyer_pdf(item):
     import io as _io
 
     club = item.club_name or "ClubLifter Venue"
-    drink = item.drink or "a complimentary welcome drink"
+    # A specific drink only when one was typed for this code. Otherwise the flyer
+    # sells the package itself (Randy, 2026-12-17): "Free Ride and Free Drink".
+    drink = (item.drink or "").strip()
     code = item.code
     payload = f"GOBEST:{code}"
 
@@ -1794,38 +1796,36 @@ def _build_flyer_pdf(item):
     c.setFillColorRGB(*ACCENT2); c.setFillAlpha(0.08); c.circle(W*0.88, H*0.30, 130, fill=1, stroke=0)
     c.setFillAlpha(1)
 
-    # Try to place the Hustler logo if available
-    top_y = H - 0.9*inch
-    logo_path = "/mnt/user-data/uploads/1787766136000_image.png"
-    placed_logo = False
-    if is_hustler and os.path.exists(logo_path):
+    # Wordmark: "Club" [car logo] "Lifter", centred as one group
+    base_y = H - 1.15*inch
+    c.setFont("Helvetica-Bold", 40)
+    w_club = c.stringWidth("Club", "Helvetica-Bold", 40)
+    w_lift = c.stringWidth("Lifter", "Helvetica-Bold", 40)
+    icon_reader, icon_w = None, 0
+    icon_path = os.path.join(app.root_path, "static", "img", "pwa-512.png")
+    if os.path.exists(icon_path):
         try:
-            from PIL import Image as _PILImage
-            logo = _PILImage.open(logo_path).convert("RGBA")
-            lb = _io.BytesIO(); logo.save(lb, format="PNG"); lb.seek(0)
-            logo_reader = ImageReader(lb)
-            logo_w = 5.4*inch; logo_h = logo_w / (logo.width/logo.height)
-            c.drawImage(logo_reader, (W-logo_w)/2, H-0.5*inch-logo_h, logo_w, logo_h, mask='auto')
-            top_y = H - 0.5*inch - logo_h - 0.4*inch
-            placed_logo = True
+            icon_reader = ImageReader(icon_path); icon_w = 0.52*inch
         except Exception:
-            placed_logo = False
-
-    if not placed_logo:
-        # ClubLifter brand text
-        c.setFillColorRGB(*ACCENT_LT); c.setFont("Helvetica-Bold", 40)
-        c.drawCentredString(W/2 - 0.55*inch, H-1.15*inch, "Club")
-        c.setFillColorRGB(*WHITE)
-        gw = c.stringWidth("Club", "Helvetica-Bold", 40)
-        c.drawString(W/2 - 0.55*inch + gw, H-1.15*inch, "Lifter")
-        # Club name
-        c.setFillColorRGB(*WHITE); c.setFont("Helvetica-Bold", 26)
-        c.drawCentredString(W/2, H-1.7*inch, club)
-        top_y = H - 2.1*inch
+            icon_reader = None
+    gap = 0.09*inch if icon_reader else 0.12*inch
+    total = w_club + gap + icon_w + (gap if icon_reader else 0) + w_lift
+    x = (W - total) / 2
+    c.setFillColorRGB(*ACCENT_LT); c.drawString(x, base_y, "Club")
+    x += w_club + gap
+    if icon_reader:
+        c.drawImage(icon_reader, x, base_y - 0.09*inch, icon_w, icon_w, mask='auto')
+        x += icon_w + gap
+    c.setFillColorRGB(*WHITE); c.drawString(x, base_y, "Lifter")
+    # Club name
+    c.setFillColorRGB(*WHITE); c.setFont("Helvetica-Bold", 26)
+    c.drawCentredString(W/2, H-1.7*inch, club)
+    top_y = H - 2.1*inch
 
     # Headline
     c.setFillColorRGB(*GOLD); c.setFont("Helvetica-Bold", 17)
-    c.drawCentredString(W/2, top_y, "★  SCAN FOR A FREE WELCOME DRINK  ★")
+    c.drawCentredString(W/2, top_y, "★  SCAN FOR A FREE WELCOME DRINK  ★" if drink
+                        else "★  SCAN FOR YOUR FREE RIDE & DRINK  ★")
 
     # QR card
     qr_size = 2.8*inch
@@ -1838,11 +1838,11 @@ def _build_flyer_pdf(item):
     c.roundRect(qr_x-pad, qr_y-pad, qr_size+2*pad, qr_size+2*pad, 18, fill=1, stroke=0)
     c.drawImage(qr_reader, qr_x, qr_y, qr_size, qr_size)
 
-    # Drink
+    # Drink (or the package, when no drink was typed for this code)
     c.setFillColorRGB(*ACCENT_LT); c.setFont("Helvetica-Bold", 11)
-    c.drawCentredString(W/2, qr_y-0.5*inch, "YOUR COMPLIMENTARY DRINK")
+    c.drawCentredString(W/2, qr_y-0.5*inch, "YOUR COMPLIMENTARY DRINK" if drink else "INCLUDED WITH THIS CODE")
     c.setFillColorRGB(*WHITE); c.setFont("Helvetica-Bold", 26)
-    c.drawCentredString(W/2, qr_y-0.92*inch, drink)
+    c.drawCentredString(W/2, qr_y-0.92*inch, drink or "Free Ride and Free Drink")
 
     # Typeable code
     c.setFillColorRGB(*MUTED); c.setFont("Helvetica", 10)
@@ -1891,7 +1891,7 @@ def app_qr_create():
         code=_gen_qr_code(club.name),
         label=label or f"{club.name} QR",
         club_id=club.id, club_name=club.name,
-        drink=drink or (club.free_drink or ""),
+        drink=drink,                      # blank = club default at redeem, "Free Ride and Free Drink" on the flyer
         active=True, created_by=session.get("username", ""),
     )
     db.session.add(item)
@@ -11770,6 +11770,23 @@ with app.app_context():
     seed_staff_accounts()
     seed_booking_links()
     seed_test_driver()
+    # One-time: QR codes created before 2026-12-17 had the club's default drink
+    # copied into them, so flyers said "House margarita" nobody typed. Blank it
+    # (redeem still falls back to the club's drink; the flyer now says
+    # "Free Ride and Free Drink").
+    if get_setting("qr_drink_copy_cleanup", "") != "done":
+        try:
+            n = 0
+            for q in QRCodeItem.query.all():
+                club = Club.query.get(q.club_id) if q.club_id else None
+                if q.drink and club and (q.drink or "").strip().lower() == (club.free_drink or "").strip().lower():
+                    q.drink = ""; n += 1
+            set_setting("qr_drink_copy_cleanup", "done")
+            db.session.commit()
+            print(f"[MIGRATION] cleared copied default drink on {n} QR code(s)", flush=True)
+        except Exception as e:
+            db.session.rollback()
+            print(f"[MIGRATION] qr drink cleanup skipped: {e}", flush=True)
     fix_known_bad_venue_coords()
     seed_demo_ride()
 
