@@ -10980,7 +10980,44 @@ def ops_ping():
         "engine_boot_utc": datetime.utcfromtimestamp(_ENGINE_BOOT).isoformat(),
         "db": app.config['SQLALCHEMY_DATABASE_URI'].split(':', 1)[0],
         "log_lines_buffered": len(_LOG_RING),
+        "storage": _ops_storage_info(),
     })
+
+def _ops_storage_info():
+    """Is /data healthy? Free space, DB size, and a real write test (a temp file
+    in /data) — the way to tell a full or read-only volume apart from a locked DB."""
+    import shutil as _shutil
+    info = {}
+    try:
+        u = _shutil.disk_usage('/data')
+        info.update(disk_total_mb=round(u.total / 1e6), disk_free_mb=round(u.free / 1e6))
+    except Exception as e:
+        info["disk_error"] = str(e)[:200]
+    try:
+        dbp = app.config['SQLALCHEMY_DATABASE_URI'].split('///', 1)[-1]
+        info["db_path"] = dbp
+        info["db_mb"] = round(os.path.getsize(dbp) / 1e6, 1)
+        info["db_journal_present"] = os.path.exists(dbp + "-journal")
+        info["db_file_writable"] = os.access(dbp, os.W_OK)
+    except Exception as e:
+        info["db_error"] = str(e)[:200]
+    try:
+        tp = f"/data/.ops_write_test_{os.getpid()}"
+        with open(tp, "w") as f:
+            f.write("ok")
+        os.remove(tp)
+        info["dir_write_test"] = "ok"
+    except Exception as e:
+        info["dir_write_test"] = f"FAILED: {e}"[:200]
+    try:
+        with db.engine.begin() as conn:
+            conn.execute(db.text("CREATE TABLE IF NOT EXISTS ops_write_probe (at TEXT)"))
+            conn.execute(db.text("DELETE FROM ops_write_probe"))
+            conn.execute(db.text("INSERT INTO ops_write_probe VALUES (:a)"), {"a": datetime.utcnow().isoformat()})
+        info["db_write_test"] = "ok"
+    except Exception as e:
+        info["db_write_test"] = f"FAILED: {e}"[:300]
+    return info
 
 @app.route('/api/ops/config')
 @ops_required
