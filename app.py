@@ -609,6 +609,17 @@ class RideEvent(db.Model):
     event       = db.Column(db.String(60), default="")     # created | assigned | status | reschedule | edit | duplicate | deleted …
     detail      = db.Column(db.String(600), default="")
 
+class EngineLog(db.Model):
+    """What the dispatch engine did and how long each tick took. The stdout ring
+    buffer dies with every deploy; this survives, so a stalled tick or a late
+    alert can still be explained days later. Rows older than ENGINE_LOG_KEEP_DAYS
+    are purged by the engine itself."""
+    id         = db.Column(db.Integer, primary_key=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
+    step       = db.Column(db.String(30), default="", index=True)  # TICK | ASSIGN | NO-DRIVER | ERROR | SLOW …
+    detail     = db.Column(db.String(800), default="")
+    ms         = db.Column(db.Integer)                             # duration, when it is a timing row
+
 class GeoCache(db.Model):
     """Pickup addresses we already resolved to coordinates. Nominatim (the free map
     service) rate-limits hard; geocoding each address once and remembering it is
@@ -9086,6 +9097,30 @@ def log_event(c_or_id, event, detail="", actor=""):
     except Exception as e:
         print(f"[EVENT] not logged ({event}): {e}", flush=True)
 
+ENGINE_LOG_KEEP_DAYS = 30
+_elog_last_err = ""
+_LAST_TICK = {"at": None, "ms": None, "steps": ""}
+
+def elog(step, detail="", ms=None):
+    """Persist one engine-log line (own connection, never raises). Also prints it,
+    so Railway's log and /api/ops/logs keep showing the same thing."""
+    global _elog_last_err
+    try:
+        print(f"[{step}] {detail}" + (f" ({ms} ms)" if ms is not None else ""), flush=True)
+    except Exception:
+        pass
+    try:
+        with db.engine.begin() as conn:
+            conn.execute(EngineLog.__table__.insert().values(
+                created_at=datetime.utcnow(), step=str(step or "")[:30],
+                detail=str(detail or "")[:800], ms=int(ms) if ms is not None else None))
+        _elog_last_err = ""
+    except Exception as e:
+        msg = str(e)[:200]
+        if msg != _elog_last_err:          # the same DB error every minute is noise
+            _elog_last_err = msg
+            print(f"[ENGINE-LOG] not saved: {msg}", flush=True)
+
 def _request_origin():
     """'ip · user-agent' of the current request, for API bookings."""
     try:
@@ -10093,21 +10128,47 @@ def _ops_numbers():
 def _send_ops_alerts(alerts):
     if not alerts or not UNASSIGNED_ALERTS:
         return
-    label = {"new": "NO DRIVER", "urgent": "URGENT – NO DRIVER", "offline": "DRIVER NOT ONLINE"}
+    label = {"new": "NO DRIVER", "urgent": "URGENT – NO DRIVER", "offline": "DRIVER NOT ONLINE",
+             "notclocked": "DRIVER NOT CLOCKED IN"}
     lines = ["ClubLifter dispatch ⚠"]
     for c, kind in alerts[:12]:
         t = _time_part(c.pickup_datetime) or c.pickup_datetime or "?"
-        extra = f" ({c.motorista})" if kind == "offline" else ""
+        extra = f" ({c.motorista})" if kind in ("offline", "notclocked") else ""
         lines.append(f"{label.get(kind, kind)}: {c.nome} {t}{extra} · {c.endereco or '?'} → {c.destination or '?'}")
     if len(alerts) > 12:
         lines.append(f"…and {len(alerts) - 12} more")
+    if any(k in ("offline", "notclocked") for _c, k in alerts):
+        lines.append(_clocked_in_line())
     lines.append(f"{PUBLIC_BASE_URL}/admin/guestlist")
     body = "\n".join(lines)[:1500]
     for num in _ops_numbers():
         send_sms_bg(num, body)
     for c, kind in alerts:
         log_event(c, "ops-alert", f"{label.get(kind, kind)} — texted {', '.join(_ops_numbers())}", actor="auto")
-    print(f"[ASSIGN] ops alerted about {len(alerts)} ride(s)", flush=True)
+    elog("ASSIGN", "ops alerted: " + "; ".join(f"{label.get(k, k)} ride {c.id} ({c.nome})" for c, k in alerts))
+
+def _clocked_in_line():
+    names = [d.name for d in Driver.query.all() if driver_clock(d) == "in"]
+    return ("Clocked in now: " + ", ".join(sorted(names))) if names else "Nobody is clocked in right now."
+
+def _warn_driver_not_clocked_in(c, drv, mins):
+    """REASSIGN_OFFLINE_LEAD_MIN before a pickup the assigned driver is not clocked
+    in (or shows no activity) and nobody on duty can take it: text the driver to
+    clock in, and give ops an early heads-up. The guest is not contacted here."""
+    t = _time_part(c.pickup_datetime)
+    clk = driver_clock(drv)
+    why = ("you are NOT clocked in" if clk != "in"
+           else "we can't see you online (dashboard closed, car not moving)")
+    phone = clean_phone(drv.phone or "")
+    if phone:
+        send_sms_bg(phone, f"ClubLifter: you have {c.nome}{(' at ' + t) if t else ''} at "
+                           f"{_short_place(c.endereco)} in {int(max(mins, 0))} min and {why}. "
+                           f"Open the ClubLifter app and tap Clock In now — otherwise the pickup "
+                           f"moves to another driver as soon as one is on duty.")
+    log_event(c, "driver-warned", f"{drv.name} not clocked in {int(max(mins, 0))} min before pickup — "
+                                  f"texted {phone or 'no phone'}; no on-duty driver to take it", actor="auto")
+    elog("ASSIGN", f"ride {c.id} ({c.nome}) {drv.name} not clocked in {int(max(mins, 0))} min before pickup, "
+                   f"driver texted, nobody on duty to take it")
 
 def auto_assign_pending():
     """Every tick: give a driver to rides that have none, fix old car-name rows, and
@@ -10133,7 +10194,7 @@ def auto_assign_pending():
             pick, why = pick_driver(c.pickup_lat, c.pickup_lng, pdt)
             if pick:
                 apply_assignment(c, pick, source="auto-retry", notify_driver=True, notify_guest=mins > -15)
-                print(f"[ASSIGN] ride {c.id} ({c.nome}) → {pick.driver.name}", flush=True)
+                elog("ASSIGN", f"ride {c.id} ({c.nome}) → {pick.driver.name} ({int(mins)} min before pickup)")
                 continue
             if (c.assign_note or "") != why:
                 c.assign_note = why[:200]
@@ -10145,9 +10206,11 @@ def auto_assign_pending():
                 db.session.commit()
                 try:
                     open_no_driver_case(c, mins)
+                    elog("NO-DRIVER", f"ride {c.id} ({c.nome}) no driver {int(mins)} min before pickup — "
+                                      f"case opened, guest texted, drivers pinged")
                 except Exception as e:
                     db.session.rollback()
-                    print(f"[NO-DRIVER] case failed for ride {c.id}: {e}", flush=True)
+                    elog("ERROR", f"NO-DRIVER case failed for ride {c.id}: {e}"[:800])
                 continue
             db.session.commit()
             continue
@@ -10174,9 +10237,18 @@ def auto_assign_pending():
                     reassign_ride(c, pick, prev_driver=drv,
                                   note=f"auto-reassigned from {drv.name} (not online)")
                     continue
-            if (c.unassigned_alert_level or 0) < 3 and mins <= nodriver_alert_min():
+            lvl = c.unassigned_alert_level or 0
+            if lvl < 1 and mins <= REASSIGN_OFFLINE_LEAD_MIN:
+                # Early heads-up: the driver gets a "clock in now" text, ops a first alert.
+                c.unassigned_alert_level = 1
+                db.session.commit()
+                _warn_driver_not_clocked_in(c, drv, mins)
+                alerts.append((c, "notclocked"))
+            elif lvl < 3 and mins <= nodriver_alert_min():
                 alerts.append((c, "offline")); c.unassigned_alert_level = 3
                 db.session.commit()
+                elog("ASSIGN", f"ride {c.id} ({c.nome}) {drv.name} still offline "
+                               f"{int(mins)} min before pickup — ops alerted")
     _send_ops_alerts(alerts)
 
 def reassign_ride(c, pick, prev_driver=None, note="", source="auto"):
@@ -10196,7 +10268,7 @@ def reassign_ride(c, pick, prev_driver=None, note="", source="auto"):
             db.session.commit()
         except Exception:
             db.session.rollback()
-    print(f"[ASSIGN] ride {c.id} moved {prev_name} → {pick.driver.name} ({note})", flush=True)
+    elog("ASSIGN", f"ride {c.id} ({c.nome}) moved {prev_name} → {pick.driver.name} ({note})")
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  RIDE STATUS (shared by the API, the app, the guest list)
@@ -10726,6 +10798,8 @@ def backfill_ride_coords(limit=4, budget_sec=10):
 def run_tracker_tick():
     """One pass of all background work. Each step is isolated so one failure
     never stops the others."""
+    t_tick = time.time()
+    timings = []
     for label, fn in (("STOPS", detect_driver_stops),
                       ("GPS-WATCH", check_gps_disconnects),
                       ("ASSIGN", auto_assign_pending),
@@ -10735,13 +10809,30 @@ def run_tracker_tick():
                       ("NO-DRIVER", no_driver_case_tick),
                       ("NIGHT-CLOSE", auto_close_night),
                       ("GEO", backfill_ride_coords),        # slow part last
-                      ("CLEANUP", _purge_old_here_photos)):
+                      ("CLEANUP", _purge_old_here_photos),
+                      ("CLEANUP", _purge_engine_log)):
+        t0 = time.time()
         try:
             fn()
         except Exception as e:
             db.session.rollback()
             print(f"[{label}] error: {e}", flush=True)
             _traceback.print_exc()
+            elog("ERROR", f"{label}: {e}"[:800])
+        ms = int((time.time() - t0) * 1000)
+        timings.append(f"{label} {ms}")
+        if ms > SLOW_STEP_MS:
+            elog("SLOW", f"{label} took {ms} ms", ms=ms)
+    total = int((time.time() - t_tick) * 1000)
+    _LAST_TICK.update(at=datetime.utcnow(), ms=total, steps=" · ".join(timings))
+    elog("TICK", " · ".join(timings), ms=total)
+
+SLOW_STEP_MS = 20000   # a step slower than this gets its own log line
+
+def _purge_engine_log():
+    cutoff = datetime.utcnow() - timedelta(days=ENGINE_LOG_KEEP_DAYS)
+    with db.engine.begin() as conn:
+        conn.execute(EngineLog.__table__.delete().where(EngineLog.created_at < cutoff))
 
 def reset_ride_tracking(c, address_changed=False, dest_changed=False):
     """After an edit/reschedule: re-arm alerts and GPS detection, and refresh the
@@ -10980,6 +11071,8 @@ def ops_ping():
         "engine_boot_utc": datetime.utcfromtimestamp(_ENGINE_BOOT).isoformat(),
         "db": app.config['SQLALCHEMY_DATABASE_URI'].split(':', 1)[0],
         "log_lines_buffered": len(_LOG_RING),
+        "last_tick_utc": _LAST_TICK["at"].isoformat() if _LAST_TICK["at"] else None,
+        "last_tick_ms": _LAST_TICK["ms"], "last_tick_steps": _LAST_TICK["steps"],
         "storage": _ops_storage_info(),
     })
 
@@ -11180,6 +11273,33 @@ def ops_sms():
              "provider_id": s.provider_id, "error": s.error}
             for s in q.order_by(SmsLog.created_at.desc()).limit(n).all()]
     return jsonify({"count": len(rows), "messages": rows})
+
+@app.route('/api/ops/engine')
+@ops_required
+def ops_engine():
+    """Persistent engine log. ?n=200 &step=ASSIGN &grep=text &since=MM/DD/YYYY HH:MM (Vegas)
+    &min_ms=20000. TICK rows carry every step's duration in ms."""
+    n = max(1, min(int(request.args.get("n") or 200), 3000))
+    q = EngineLog.query
+    if request.args.get("step"):
+        q = q.filter(EngineLog.step == request.args["step"].upper())
+    if request.args.get("grep"):
+        q = q.filter(EngineLog.detail.like(f"%{request.args['grep']}%"))
+    if request.args.get("min_ms"):
+        q = q.filter(EngineLog.ms >= int(request.args["min_ms"]))
+    since = request.args.get("since", "").strip()
+    if since:
+        for fmt in ("%m/%d/%Y %H:%M", "%m/%d/%Y %I:%M %p", "%m/%d/%Y"):
+            try:
+                from zoneinfo import ZoneInfo as _ZI
+                from datetime import timezone as _tz
+                loc = datetime.strptime(since, fmt).replace(tzinfo=_ZI("America/Los_Angeles"))
+                q = q.filter(EngineLog.created_at >= loc.astimezone(_tz.utc).replace(tzinfo=None)); break
+            except ValueError:
+                pass
+    rows = [{"at": _ops_dt(r.created_at), "step": r.step, "ms": r.ms, "detail": r.detail}
+            for r in q.order_by(EngineLog.created_at.desc()).limit(n).all()]
+    return jsonify({"count": len(rows), "rows": rows})
 
 @app.route('/api/ops/roster')
 @ops_required
