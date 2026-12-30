@@ -4821,6 +4821,145 @@ def api_ride_back():
         "pickup_datetime": ride.pickup_datetime,
     })
 
+@app.route('/api/v1/book-ride', methods=['POST'])
+@app.route('/api/ai/book-ride', methods=['POST'])
+@require_api_key
+def api_book_ride():
+    """Book a ride-only trip (no package) for a guest, by phone/AI agent or partner.
+    Works for a guest who has no booking in the system — e.g. a VIP already at the
+    club who just needs a ride back to their hotel.
+
+    POST JSON:
+      customer_name    (required)  "Hanson Mao"
+      customer_phone   (required)  "+17025551234"
+      pickup           (required)  where we collect them: a club name ("Hustler Club Las Vegas")
+                                   or an address/hotel ("Luxor Hotel")
+      destination      (required)  where they go: hotel/address, or a club name
+      pickup_datetime  (optional)  "MM/DD/YYYY HH:MM AM/PM" — omit for as soon as possible
+      guests           (optional)  number of people, default 1
+      notes            (optional)  free text shown to dispatch and the driver
+      source           (optional)  who booked it, default "ai" (also read from X-Source)
+
+    If the pickup is one of our clubs this is a RETURN ride. When the guest already
+    has tonight's booking (matched by phone) the return is attached to it; otherwise
+    a standalone ride is created. A driver is assigned right away when one is on
+    duty; otherwise dispatch gets the normal no-driver alerts. The guest is texted.
+
+    Returns: success, customer_id, direction ("return" | "to_club" | "transfer"),
+    pickup, destination, pickup_datetime, driver (name or null), message.
+    """
+    data = request.get_json(silent=True) or request.form
+    name = (data.get("customer_name") or data.get("name") or "").strip()
+    phone = (data.get("customer_phone") or data.get("phone") or "").strip()
+    pickup = (data.get("pickup") or data.get("pickup_address") or "").strip()
+    destination = (data.get("destination") or data.get("dropoff") or "").strip()
+    pickup_dt = (data.get("pickup_datetime") or data.get("datetime") or "").strip()
+    notes = (data.get("notes") or data.get("details") or "").strip()
+    source = (request.headers.get("X-Source") or data.get("source") or "ai").strip()[:40]
+    try:
+        guests = max(1, int(data.get("guests") or 1))
+    except (TypeError, ValueError):
+        guests = 1
+    missing = [k for k, v in (("customer_name", name), ("customer_phone", phone),
+                              ("pickup", pickup), ("destination", destination)) if not v]
+    if missing:
+        return jsonify({"success": False, "error": f"{', '.join(missing)} required"}), 400
+    if not _looks_like_phone(phone):
+        return jsonify({"success": False, "error": f"customer_phone must be a phone number (got '{phone[:40]}')"}), 400
+    if pickup_dt and parse_pickup_datetime(normalize_pickup_datetime(pickup_dt)) is None:
+        return jsonify({"success": False, "error": "pickup_datetime must look like MM/DD/YYYY HH:MM AM/PM"}), 400
+    new_dt = (normalize_pickup_datetime(pickup_dt) if pickup_dt
+              else vegas_naive_now().strftime("%m/%d/%Y %I:%M %p"))
+
+    from_club = club_for_destination(pickup)
+    to_club = club_for_destination(destination)
+    direction = "return" if from_club else ("to_club" if to_club else "transfer")
+    created_by = f"api:{source}"
+
+    # A guest who came with us tonight and wants to go back: attach the return to
+    # their booking so dispatch sees one guest, one night.
+    if direction == "return":
+        orig = _find_customer_by_phone(phone)
+        if (orig and not orig.is_return_ride and not orig.has_return_ride
+                and orig.status not in ("no_show", "cancelled")
+                and orig.created_at and (datetime.utcnow() - orig.created_at) <= timedelta(hours=36)):
+            ride, err = _create_return_ride(orig, pickup_dt, created_by=created_by,
+                                            custom_dropoff=destination)
+            if err:
+                return jsonify({"success": False, "error": err})
+            if notes:
+                ride.details = (ride.details + " — " + notes)[:500] if ride.details else notes[:500]
+                db.session.commit()
+            dname, _ = ride_driver_display(ride)
+            if not dname:   # with a driver the helper already texted the guest
+                send_sms_many([phone], _book_ride_message(ride, ""))
+            return jsonify({"success": True, "customer_id": ride.id, "original_id": orig.id,
+                            "direction": direction, "pickup": ride.endereco, "destination": ride.destination,
+                            "pickup_datetime": ride.pickup_datetime, "driver": dname or None,
+                            "message": _book_ride_message(ride, dname)})
+
+    pickup_addr = pickup
+    if from_club and from_club.address:
+        pickup_addr = from_club.address
+    ride = Customer(
+        nome=name, phone=phone, endereco=pickup_addr, destination=destination,
+        details=(f"Ride only (no package) — booked by {source}" + (f" — {notes}" if notes else ""))[:500],
+        package="", guests=guests, pickup_datetime=new_dt, needs_transport=True,
+        promoter=created_by, is_return_ride=(direction != "to_club"),
+        status="scheduled", club_status="coming",
+    )
+    if from_club and from_club.lat is not None:
+        ride.pickup_lat, ride.pickup_lng = from_club.lat, from_club.lng
+    else:
+        ride.pickup_lat, ride.pickup_lng = geocode_address(pickup_addr)
+    if to_club and to_club.lat is not None:
+        ride.dest_lat, ride.dest_lng = to_club.lat, to_club.lng
+    else:
+        ride.dest_lat, ride.dest_lng = geocode_address(destination)
+
+    pick, why = pick_driver(ride.pickup_lat, ride.pickup_lng, parse_pickup_datetime(new_dt))
+    if pick:
+        ride.motorista = pick.driver.name
+        ride.motorista_phone = pick.driver.phone or ""
+        if pick.car:
+            ride.car_name = pick.car.name
+            ride.car_string_val = pick.car.car_string()
+            ride.car_photo = pick.car.photo or ""
+        if pick.dist_mi not in (None, float("inf")):
+            ride.distancia = round(pick.dist_mi, 2)
+        ride.assign_note = (pick.note or "")[:200]
+    else:
+        ride.motorista = ""
+        ride.assign_note = (why or "")[:200]
+    ride.source = "api"
+    ride.created_by = f"{created_by} · {_request_origin()}"[:160]
+    db.session.add(ride)
+    db.session.commit()
+    log_event(ride, "created", f"ride only ({direction}) via API by {source} · {new_dt} · {pickup_addr} → {destination}"
+              + (f" · driver {ride.motorista}" if ride.motorista else f" · NO DRIVER ({ride.assign_note})"),
+              actor="api")
+    dname = pick.driver.name if pick else ""
+    if pick:
+        notify_driver_of_ride(ride, pick.driver, "assigned")
+    send_sms_many([phone], _book_ride_message(ride, dname),
+                  f"{PUBLIC_BASE_URL}/uploads/{ride.car_photo}" if ride.car_photo else "")
+    fire_webhook({"type": "ride_created", "customer_id": ride.id, "direction": direction,
+                  "customer_name": name, "customer_phone": phone, "pickup_address": pickup_addr,
+                  "destination": destination, "pickup_datetime": new_dt, "created_by": created_by})
+    return jsonify({"success": True, "customer_id": ride.id, "direction": direction,
+                    "pickup": pickup_addr, "destination": destination, "pickup_datetime": new_dt,
+                    "driver": dname or None, "message": _book_ride_message(ride, dname)})
+
+def _book_ride_message(ride, driver_name):
+    t = _time_part(ride.pickup_datetime)
+    when = f" at {t}" if t else ""
+    base = (f"Hi {ride.nome}! Your ClubLifter ride is booked{when}: "
+            f"{_short_place(ride.endereco)} → {_short_place(ride.destination)}.")
+    if driver_name:
+        car = f" in a {ride.car_string_val}" if ride.car_string_val else ""
+        return base + f" {driver_name}{car} will pick you up. They may call from this number — please answer."
+    return base + " We're confirming your driver now and will text you their name."
+
 @app.route('/api/app/ride-back', methods=['POST'])
 def app_ride_back():
     """App: a logged-in user books their own return ride (club → hotel/origin)."""
