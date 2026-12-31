@@ -2473,6 +2473,65 @@ class NoDriverCase(db.Model):
     created_at  = db.Column(db.DateTime, default=datetime.utcnow)
     resolved_at = db.Column(db.DateTime, nullable=True)
 
+class VipGuest(db.Model):
+    """A guest the club marked as VIP, by phone. Rides from that phone get the
+    priority star automatically, the Guest List shows a VIP badge, and the phone
+    agent (Heather) treats the caller as VIP: books their rides, including the
+    ride back, and hands them to a person on the first request. Managed at
+    /admin/vips (dispatch roles)."""
+    __tablename__ = "vip_guest"
+    id         = db.Column(db.Integer, primary_key=True)
+    name       = db.Column(db.String(120), default="")
+    phone      = db.Column(db.String(40), nullable=False)       # as typed
+    phone_key  = db.Column(db.String(10), index=True, nullable=False)   # last 10 digits
+    level      = db.Column(db.String(20), default="vip")        # vip | gold | platinum (free text)
+    note       = db.Column(db.String(300), default="")          # "host: Mike", "60k spend 12/2026"
+    active     = db.Column(db.Boolean, default=True)
+    created_by = db.Column(db.String(80), default="")
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+def _phone_key(p):
+    d = ''.join(ch for ch in str(p or "") if ch.isdigit())
+    return d[-10:] if len(d) >= 10 else d
+
+def vip_for_phone(phone):
+    k = _phone_key(phone)
+    if not k:
+        return None
+    return VipGuest.query.filter_by(phone_key=k, active=True).first()
+
+def vip_for_customer(c):
+    for p in (c.get_phones() if c else []):
+        v = vip_for_phone(p)
+        if v:
+            return v
+    return None
+
+def vip_payload(v):
+    if not v:
+        return {"vip": False}
+    return {"vip": True, "vip_name": v.name or "", "vip_level": v.level or "vip", "vip_note": v.note or ""}
+
+@db.event.listens_for(db.Model, "before_insert", propagate=True)
+def _vip_star_on_insert(mapper, connection, target):
+    """Every new ride from a VIP phone gets the priority star, whatever created it
+    (dashboard, app, CartVIP, Heather, return ride)."""
+    try:
+        if not isinstance(target, Customer) or target.priority:
+            return
+        keys = {_phone_key(x) for x in ([target.phone] + list(json.loads(target.phones_json or "[]"))) if x}
+        keys.discard("")
+        if not keys:
+            return
+        t = VipGuest.__table__
+        row = connection.execute(t.select().where(t.c.phone_key.in_(list(keys)), t.c.active == True).limit(1)).first()
+        if row is not None:
+            target.priority = True
+            target.details = (f"VIP guest{(' — ' + row.note) if row.note else ''}"
+                              + (f" — {target.details}" if target.details else ""))[:500]
+    except Exception as e:
+        print(f"[VIP] insert hook: {e}", flush=True)
+
 def nodriver_alert_min():
     try:
         return max(1, int(float(get_setting("nodriver_alert_min", "10") or 10)))
@@ -2542,20 +2601,51 @@ def _drivers_to_ping(c, pdt):
         seen.add(e.driver.id); out.append(e.driver)
     return out
 
-def open_no_driver_case(c, mins_left):
-    """The pickup is NODRIVER_ALERT_MIN away and still has no driver."""
-    case = NoDriverCase(customer_id=c.id, token=_gen_track_token(12), credit=uber_credit_amount())
+def _on_duty_drivers(pdt):
+    entries = roster_at(pdt or vegas_naive_now())
+    positions = gps_positions(allow_fetch=False) or {}
+    return [e.driver for e in entries if driver_on_duty(e.driver, car=e.car, positions=positions)]
+
+def rideshare_message(c):
+    """Randy (12/29): when nobody is clocked in, don't offer 'wait' — send the guest
+    to a ride share right away, with club credit handled at the door."""
+    t = _time_part(c.pickup_datetime)
+    dest = _short_place(c.destination) if c.destination else "the club"
+    credit = uber_credit_amount()
+    return (f"Hi {c.nome}, we're a very popular choice tonight and our cars are backed up for your "
+            f"{t + ' ' if t else ''}pickup. So you're not left waiting, grab a ride share of your choice to {dest}, "
+            f"show your receipt to the hostess at the front door, and we'll take care of you with "
+            f"{('$%g in ' % credit) if credit else ''}club credit. Sorry for the hassle — see you soon!")
+
+def open_no_driver_case(c, mins_left, assigned=None):
+    """The pickup is NODRIVER_ALERT_MIN away and nobody can take it. Two modes:
+      · somebody is clocked in (just busy): guest gets 'running behind' + options
+        link (wait / later / ride share), on-duty drivers are pinged to Claim;
+      · NOBODY is clocked in (or the assigned driver is offline and no one on duty
+        can cover): guest is told to grab a ride share now, credit at the door.
+    `assigned` = the offline driver the ride still sits on, if any."""
+    pdt = parse_pickup_datetime(c.pickup_datetime)
+    duty = [d for d in _on_duty_drivers(pdt) if not assigned or d.id != assigned.id]
+    mode = "options" if duty else "rideshare"
+    case = NoDriverCase(customer_id=c.id, token=_gen_track_token(12), credit=uber_credit_amount(),
+                        status="open" if mode == "options" else "uber")
+    if mode == "rideshare":
+        case.resolved_at = datetime.utcnow()
     db.session.add(case); db.session.commit()
     link = nodriver_link(case)
     t = _time_part(c.pickup_datetime)
     # 1. guest
-    send_sms_many(c.get_phones() or [c.phone],
-                  f"Hi {c.nome}, your ClubLifter driver is running a few minutes behind for your "
-                  f"{t + ' ' if t else ''}pickup. We're confirming a new arrival time now and will text it to you. "
-                  f"Don't want to wait? See your options here: {link}")
-    # 2. drivers
-    pdt = parse_pickup_datetime(c.pickup_datetime)
+    if mode == "rideshare":
+        send_sms_many(c.get_phones() or [c.phone], rideshare_message(c))
+    else:
+        send_sms_many(c.get_phones() or [c.phone],
+                      f"Hi {c.nome}, your ClubLifter driver is running a few minutes behind for your "
+                      f"{t + ' ' if t else ''}pickup. We're confirming a new arrival time now and will text it to you. "
+                      f"Don't want to wait? See your options here: {link}")
+    # 2. drivers (everyone rostered when nobody is on duty — a late clock-in can still save it)
     drivers = _drivers_to_ping(c, pdt)
+    if assigned:
+        drivers = [d for d in drivers if d.id != assigned.id]
     for d in drivers:
         send_sms_bg(clean_phone(d.phone),
                     f"ClubLifter: {c.nome}{(' at ' + t) if t else ''} at {_short_place(c.endereco)} has NO DRIVER "
@@ -2564,11 +2654,18 @@ def open_no_driver_case(c, mins_left):
     case.pinged = ", ".join(d.name for d in drivers)[:500]
     db.session.commit()
     # 3. ops
-    _ops_text(f"ClubLifter dispatch ⚠\nNO DRIVER in {int(max(mins_left, 0))} min: {_ride_line(c)}\n"
-              f"Guest texted (wait / later / Uber + ${uber_credit_amount():g} club credit). "
+    who = f"{assigned.name} assigned but offline — " if assigned else ""
+    if mode == "rideshare":
+        guest_txt = (f"NOBODY CLOCKED IN. Guest told to grab a ride share now; "
+                     f"${uber_credit_amount():g} club credit at the door (show receipt to the hostess).")
+    else:
+        guest_txt = f"Guest texted (wait / later / ride share + ${uber_credit_amount():g} club credit)."
+    _ops_text(f"ClubLifter dispatch ⚠\nNO DRIVER in {int(max(mins_left, 0))} min: {_ride_line(c)}\n{who}{guest_txt} "
               f"Drivers pinged: {case.pinged or 'none on the roster'}.\n{PUBLIC_BASE_URL}/admin/guestlist")
-    log_event(c, "ops-alert", f"NO DRIVER {int(max(mins_left, 0))} min before pickup — guest texted options, "
+    log_event(c, "ops-alert", f"NO DRIVER {int(max(mins_left, 0))} min before pickup — {who}"
+                              f"{'guest sent to ride share (credit at the door)' if mode == 'rideshare' else 'guest texted options'}, "
                               f"drivers pinged: {case.pinged or 'none'}", actor="auto")
+    elog("NO-DRIVER", f"ride {c.id} ({c.nome}) mode={mode} {who}pinged={case.pinged or 'none'}")
     print(f"[NO-DRIVER] case #{case.id} for ride {c.id} ({c.nome}); pinged {case.pinged or 'nobody'}", flush=True)
     return case
 
@@ -4374,6 +4471,7 @@ def app_admin_guests():
             "report_reason": c.report_reason or "",
             "is_return_ride": bool(c.is_return_ride), "has_return_ride": bool(c.has_return_ride),
             "promoter": c.promoter or "",
+            "vip": vip_for_customer(c) is not None,
         })
         items.append(item)
     return jsonify({"success": True, "filters": f, "total": len(rows), **counts,
@@ -4548,11 +4646,13 @@ def ai_lookup():
     phone = request.args.get('phone', '') or request.args.get('from', '')
     c = _find_customer_by_phone(phone)
     if not c:
-        return jsonify({"found": False, "message": "No booking found for that phone number."})
+        return jsonify({"found": False, "message": "No booking found for that phone number.",
+                        **vip_payload(vip_for_phone(phone))})
     ride_status, ride_status_text = _ride_status_info(c)
     extras = ride_status_extras(c)
     return jsonify({
         "found": True,
+        **vip_payload(vip_for_phone(phone) or vip_for_customer(c)),
         "customer_id":     c.id,
         "name":            c.nome,
         "phone":           c.phone,
@@ -4592,6 +4692,16 @@ def ai_lookup():
         "package_price":   _package_price(c.package),
         "price_total":     c.price_total,
     })
+
+@app.route('/api/v1/vip', methods=['GET'])
+@app.route('/api/ai/vip', methods=['GET'])
+@require_api_key
+def api_vip_check():
+    """Is this phone a marked VIP guest?  GET /api/ai/vip?phone=+17025551234
+    → {"vip": true, "vip_name": "Jane Doe", "vip_level": "vip", "vip_note": "..."}
+      or {"vip": false}"""
+    phone = request.args.get('phone', '') or request.args.get('from', '')
+    return jsonify(vip_payload(vip_for_phone(phone)))
 
 @app.route('/api/ai/update-notes', methods=['POST'])
 @require_api_key
@@ -4948,7 +5058,8 @@ def api_book_ride():
                   "destination": destination, "pickup_datetime": new_dt, "created_by": created_by})
     return jsonify({"success": True, "customer_id": ride.id, "direction": direction,
                     "pickup": pickup_addr, "destination": destination, "pickup_datetime": new_dt,
-                    "driver": dname or None, "message": _book_ride_message(ride, dname)})
+                    "driver": dname or None, "message": _book_ride_message(ride, dname),
+                    **vip_payload(vip_for_phone(phone))})
 
 def _book_ride_message(ride, driver_name):
     t = _time_part(ride.pickup_datetime)
@@ -5595,6 +5706,57 @@ def admin_api():
         return redirect(url_for("login"))
     current_key = get_setting("api_access_key", "")
     return render_template('admin_api.html', api_key=current_key)
+
+@app.route('/admin/vips')
+def admin_vips():
+    if not session.get("logged") or not can_dispatch():
+        return redirect(url_for("login"))
+    vips = VipGuest.query.filter_by(active=True).order_by(VipGuest.created_at.desc()).all()
+    rides = {}
+    for v in vips:
+        rides[v.id] = sum(1 for c in Customer.query.filter(Customer.phone.like(f"%{v.phone_key[-7:]}%")).all()
+                          if _phone_key(c.phone) == v.phone_key)
+    return render_template('admin_vips.html', vips=vips, rides=rides, vt=vegas_datetime)
+
+@app.route('/admin/vips/add', methods=['POST'])
+def admin_vips_add():
+    if not can_dispatch():
+        return jsonify({"success": False, "error": "Unauthorized"}), 401
+    src = request.form if request.form else (request.get_json(silent=True) or {})
+    name = (src.get("name") or "").strip()[:120]
+    phone = (src.get("phone") or "").strip()[:40]
+    key = _phone_key(phone)
+    if len(key) < 10:
+        return jsonify({"success": False, "error": "Phone must have 10 digits"}), 400
+    v = VipGuest.query.filter_by(phone_key=key).first()
+    if v:
+        v.active = True
+        v.name = name or v.name
+        v.phone = phone
+    else:
+        v = VipGuest(name=name, phone=phone, phone_key=key)
+        db.session.add(v)
+    v.level = (src.get("level") or "vip").strip()[:20] or "vip"
+    v.note = (src.get("note") or "").strip()[:300]
+    v.created_by = session.get("username", "")[:80]
+    db.session.commit()
+    # Star the rides this phone already has open
+    for c in Customer.query.filter(Customer.status.in_(("scheduled", "waitlist", "picked_up"))).all():
+        if _phone_key(c.phone) == key and not c.priority:
+            c.priority = True
+    db.session.commit()
+    print(f"[VIP] {v.name} {v.phone} ({v.level}) marked by {session.get('username')}", flush=True)
+    return jsonify({"success": True, "id": v.id})
+
+@app.route('/admin/vips/remove/<int:vid>', methods=['POST'])
+def admin_vips_remove(vid):
+    if not can_dispatch():
+        return jsonify({"success": False, "error": "Unauthorized"}), 401
+    v = VipGuest.query.get_or_404(vid)
+    v.active = False
+    db.session.commit()
+    print(f"[VIP] {v.name} {v.phone} removed by {session.get('username')}", flush=True)
+    return jsonify({"success": True})
 
 @app.route('/admin/api/generate', methods=['POST'])
 def generate_api_key():
@@ -8569,8 +8731,9 @@ def admin_guestlist():
     _dups = flag_duplicates(all_customers)
     ride_info = {c.id: _guest_row_info(c, dup_of=_dups.get(c.id)) for c in all_customers}
     unassigned = sum(1 for v in ride_info.values() if v["unassigned"])
+    vip_ids = {c.id for c in all_customers if vip_for_customer(c)}
     return render_template('admin_guestlist.html',
-        customers=all_customers, clubs=clubs,
+        customers=all_customers, clubs=clubs, vip_ids=vip_ids,
         ride_info=ride_info, unassigned=unassigned,
         filter_type=filter_type, filter_club=filter_club,
         filter_date_iso=filter_date_iso, view_all=view_all,
@@ -10377,17 +10540,26 @@ def auto_assign_pending():
                                   note=f"auto-reassigned from {drv.name} (not online)")
                     continue
             lvl = c.unassigned_alert_level or 0
-            if lvl < 1 and mins <= REASSIGN_OFFLINE_LEAD_MIN:
+            if lvl < 1 and nodriver_alert_min() < mins <= REASSIGN_OFFLINE_LEAD_MIN:
                 # Early heads-up: the driver gets a "clock in now" text, ops a first alert.
                 c.unassigned_alert_level = 1
                 db.session.commit()
                 _warn_driver_not_clocked_in(c, drv, mins)
                 alerts.append((c, "notclocked"))
             elif lvl < 3 and mins <= nodriver_alert_min():
-                alerts.append((c, "offline")); c.unassigned_alert_level = 3
+                # Randy (12/29): never leave this to a human. The guest gets the
+                # no-driver treatment (ride share + credit at the door when nobody
+                # is clocked in), ops are told, rostered drivers are pinged.
+                c.unassigned_alert_level = 3
                 db.session.commit()
+                try:
+                    open_no_driver_case(c, mins, assigned=drv)
+                except Exception as e:
+                    db.session.rollback()
+                    alerts.append((c, "offline"))
+                    elog("ERROR", f"NO-DRIVER case (offline driver) failed for ride {c.id}: {e}"[:800])
                 elog("ASSIGN", f"ride {c.id} ({c.nome}) {drv.name} still offline "
-                               f"{int(mins)} min before pickup — ops alerted")
+                               f"{int(mins)} min before pickup — no-driver case opened")
     _send_ops_alerts(alerts)
 
 def reassign_ride(c, pick, prev_driver=None, note="", source="auto"):

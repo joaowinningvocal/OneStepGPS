@@ -80,6 +80,7 @@
         <a href="/admin/tracking" class="{{ 'active' if active_page=='tracking' }}"><span class="ic">📍</span> Tracking</a>
         {% if session.get('role') in ['master','club_owner'] %}<a href="/admin/driver-tracking" class="{{ 'active' if active_page=='driver-tracking' }}"><span class="ic">🚗</span> Driver Tracking</a>{% endif %}
         <a href="/admin/guestlist" class="{{ 'active' if active_page=='guestlist' }}"><span class="ic">📋</span> Guest List</a>
+        <a href="/admin/vips" class="{{ 'active' if active_page=='vips' }}"><span class="ic">👑</span> VIP Guests</a>
         {% if session.get('role') in ['master','club_owner','club_manager'] %}<a href="/admin/packages" class="{{ 'active' if active_page=='packages' }}"><span class="ic">📦</span> Packages</a>{% endif %}
         {% if session.get('role') in ['master','club_owner','club_manager'] %}<a href="/admin/drivers"  class="{{ 'active' if active_page=='drivers' }}"><span class="ic">🚘</span> Drivers</a>{% endif %}
         <a href="/admin/schedule" class="{{ 'active' if active_page=='schedule' }}"><span class="ic">🗂️</span> Driver Management</a>

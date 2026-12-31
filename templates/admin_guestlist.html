@@ -328,7 +328,7 @@
                         <td><span class="b-time edit-time" onclick="editTime({{ c.id }}, '{{ c.pickup_datetime|e }}')" title="Click to change pickup time">{{ c.pickup_datetime.split(' ')[1] ~ ' ' ~ c.pickup_datetime.split(' ')[2] if c.pickup_datetime and c.pickup_datetime.split(' ')|length >= 3 else '—' }}</span></td>
                         <td class="name name-click">
                             <button class="prio-star {{ 'on' if c.priority else '' }}" id="prio-{{ c.id }}" onclick="event.stopPropagation();togglePriority({{ c.id }})" title="Mark as priority">★</button>
-                            <span onclick="toggleDetails({{ c.id }})" style="cursor:pointer;"><span class="caret" id="caret-{{ c.id }}">▸</span> {{ c.nome }}{% if c.reported %} <span title="Reported by {{ c.reported_by }}: {{ c.report_reason }}" style="cursor:help;">🚩</span>{% endif %}{% if c.is_return_ride %} <span class="return-badge" title="{{ c.details }}">↩ RETURN</span>{% endif %}</span>
+                            <span onclick="toggleDetails({{ c.id }})" style="cursor:pointer;"><span class="caret" id="caret-{{ c.id }}">▸</span> {{ c.nome }}{% if c.reported %} <span title="Reported by {{ c.reported_by }}: {{ c.report_reason }}" style="cursor:help;">🚩</span>{% endif %}{% if c.is_return_ride %} <span class="return-badge" title="{{ c.details }}">↩ RETURN</span>{% endif %}{% if c.id in vip_ids %} <span class="return-badge" style="background:rgba(251,191,36,.14);border-color:rgba(251,191,36,.45);color:#fbbf24;" title="Marked VIP guest (VIP Guests page)">👑 VIP</span>{% endif %}</span>
                         </td>
                         <td style="font-size:.78rem;">
                             {% for p in c.get_phones() %}
